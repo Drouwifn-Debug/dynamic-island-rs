@@ -1,0 +1,587 @@
+//! The window of the island: a layered, always-on-top window that is as big as the island (plus its shadow) and is
+//! moved / resized with every frame. Pixels with zero alpha let the mouse through, so the island never blocks anything.
+
+use super::{log, winrt, MediaMsg};
+use dynamic_island::media::Cmd;
+use dynamic_island::text::Fonts;
+use dynamic_island::ui::{App, Frame};
+use std::cell::RefCell;
+use std::ptr::{null, null_mut};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Instant;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::*;
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_MEDIA: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
+const TIMER_ID: usize = 1;
+const CMD_AUTOSTART: usize = 1;
+const CMD_OPEN: usize = 3;
+const CMD_EXIT: usize = 2;
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_NAME: &str = "DynamicIslandRs";
+
+fn w(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ---------------------------------------------------------------------------------------------- the bitmap of the window
+
+struct Dib {
+    dc: HDC,
+    bmp: HBITMAP,
+    bits: *mut u8,
+    w: i32,
+    h: i32,
+}
+
+impl Dib {
+    fn new() -> Dib {
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        Dib { dc, bmp: null_mut(), bits: null_mut(), w: 0, h: 0 }
+    }
+
+    /// One bitmap that is big enough for the largest frame is reused (a frame uses its upper left corner).
+    fn ensure(&mut self, w: i32, h: i32) -> bool {
+        if !self.bmp.is_null() && w <= self.w && h <= self.h {
+            return true;
+        }
+        let (nw, nh) = (w.max(self.w) + 16, h.max(self.h) + 16);
+        unsafe {
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = nw;
+            bi.bmiHeader.biHeight = -nh; // top-down
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut core::ffi::c_void = null_mut();
+            let bmp = CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                return false;
+            }
+            SelectObject(self.dc, bmp as _);
+            if !self.bmp.is_null() {
+                DeleteObject(self.bmp as _);
+            }
+            self.bmp = bmp;
+            self.bits = bits as *mut u8;
+            self.w = nw;
+            self.h = nh;
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- state
+
+struct State {
+    hwnd: HWND,
+    app: App,
+    rx: Receiver<MediaMsg>,
+    tx_cmd: Sender<Cmd>,
+    dib: Dib,
+    last: Instant,
+    timer_ms: u32,
+    tracking: bool,
+    shown: bool,
+}
+
+thread_local! {
+    static ST: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+fn cursor() -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe {
+        GetCursorPos(&mut p);
+    }
+    (p.x, p.y)
+}
+
+unsafe fn present(st: &mut State, f: &Frame) {
+    if f.w == 0 || f.h == 0 || !st.dib.ensure(f.w as i32, f.h as i32) {
+        return;
+    }
+    let stride = st.dib.w as usize * 4;
+    let row = f.w as usize * 4;
+    for y in 0..f.h as usize {
+        std::ptr::copy_nonoverlapping(f.bgra.as_ptr().add(y * row), st.dib.bits.add(y * stride), row);
+    }
+    let pt = POINT { x: f.x, y: f.y };
+    let size = SIZE { cx: f.w as i32, cy: f.h as i32 };
+    let src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    UpdateLayeredWindow(st.hwnd, null_mut(), &pt, &size, st.dib.dc, &src, 0, &blend, ULW_ALPHA);
+    if !st.shown {
+        st.shown = true;
+        ShowWindow(st.hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+/// Grabs a piece of the screen (BGRA). The island itself is excluded from the grab while it is taken.
+unsafe fn capture(hwnd: HWND, x: i32, y: i32, wd: i32, ht: i32) -> Option<Vec<u8>> {
+    if wd <= 0 || ht <= 0 {
+        return None;
+    }
+    SetWindowDisplayAffinity(hwnd, 0x11); // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+; older versions just fail)
+    let screen = GetDC(null_mut());
+    let mem = CreateCompatibleDC(screen);
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = wd;
+    bi.bmiHeader.biHeight = -ht;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut core::ffi::c_void = null_mut();
+    let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    let mut out = None;
+    if !bmp.is_null() && !bits.is_null() {
+        let old = SelectObject(mem, bmp as _);
+        if BitBlt(mem, 0, 0, wd, ht, screen, x, y, SRCCOPY | CAPTUREBLT) != 0 {
+            let n = wd as usize * ht as usize * 4;
+            let mut v = vec![0u8; n];
+            std::ptr::copy_nonoverlapping(bits as *const u8, v.as_mut_ptr(), n);
+            out = Some(v);
+        }
+        SelectObject(mem, old);
+    }
+    if !bmp.is_null() {
+        DeleteObject(bmp as _);
+    }
+    DeleteDC(mem);
+    ReleaseDC(null_mut(), screen);
+    SetWindowDisplayAffinity(hwnd, 0); // WDA_NONE
+    out
+}
+
+/// Whatever the interface wants from Windows: commands for the player, the screen grab, the timer.
+unsafe fn after(st: &mut State) {
+    for c in st.app.take_commands() {
+        let _ = st.tx_cmd.send(c);
+    }
+    if let Some(req) = st.app.take_backdrop_request() {
+        // keep the island above everything else, then look at what is behind it
+        SetWindowPos(st.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        match capture(st.hwnd, req.x, req.y, req.w, req.h) {
+            Some(raw) => st.app.provide_backdrop(&raw, req.w as usize, req.h as usize),
+            None => {
+                log("screen grab failed: the panel opens without glass");
+                st.app.backdrop_failed()
+            }
+        }
+        st.last = Instant::now();
+    }
+    schedule(st);
+}
+
+unsafe fn schedule(st: &mut State) {
+    match st.app.next_tick_ms() {
+        Some(ms) => {
+            // the timer of Windows is not finer than ~15.6 ms; 10 ms gives 64 frames per second
+            let ms = if ms <= 16 { 10 } else { ms };
+            if st.timer_ms != ms {
+                if st.timer_ms == 0 {
+                    st.last = Instant::now();
+                }
+                SetTimer(st.hwnd, TIMER_ID, ms, None);
+                st.timer_ms = ms;
+            }
+        }
+        None => {
+            if st.timer_ms != 0 {
+                KillTimer(st.hwnd, TIMER_ID);
+                st.timer_ms = 0;
+            }
+        }
+    }
+}
+
+unsafe fn frame(st: &mut State) {
+    let now = Instant::now();
+    let dt = (now - st.last).as_secs_f32();
+    st.last = now;
+    let changed = st.app.tick(dt, Some(cursor()));
+    if changed || !st.shown {
+        let f = st.app.render();
+        present(st, &f);
+    }
+    after(st);
+}
+
+unsafe fn drain_media(st: &mut State) {
+    while let Ok(m) = st.rx.try_recv() {
+        match m {
+            MediaMsg::State(s) => st.app.set_media(s),
+            MediaMsg::Cover(c) => st.app.set_cover(c),
+            MediaMsg::Volume(v) => st.app.set_volume(v),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- window procedure
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_DESTROY {
+        tray_remove(hwnd);
+        PostQuitMessage(0);
+        return 0;
+    }
+    // the menu of the tray icon runs its own message loop: it must not happen while the state is borrowed
+    if msg == WM_TRAY {
+        let ev = (lp & 0xFFFF) as u32;
+        if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+            let cmd = tray_menu(hwnd);
+            if cmd == CMD_EXIT {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            with_state(|st| match cmd {
+                CMD_AUTOSTART => set_autostart(!autostart_enabled()),
+                CMD_OPEN => {
+                    st.app.open();
+                    after(st);
+                }
+                _ => {}
+            });
+        } else if ev == WM_LBUTTONDBLCLK {
+            with_state(|st| {
+                st.app.open();
+                after(st);
+            });
+        }
+        return 0;
+    }
+    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ST.with(|c| match c.try_borrow_mut() {
+            Ok(mut b) => match b.as_mut() {
+                Some(st) => handle(st, hwnd, msg, wp, lp),
+                None => None,
+            },
+            Err(_) => None,
+        })
+    }))
+    .unwrap_or(None);
+    match handled {
+        Some(r) => r,
+        None => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn with_state(f: impl FnOnce(&mut State)) {
+    ST.with(|c| {
+        if let Ok(mut b) = c.try_borrow_mut() {
+            if let Some(st) = b.as_mut() {
+                f(st);
+            }
+        }
+    });
+}
+
+unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> {
+    match msg {
+        WM_MOUSEACTIVATE => Some(MA_NOACTIVATE as LRESULT),
+        WM_MOUSEMOVE => {
+            if !st.tracking {
+                let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                TrackMouseEvent(&mut t);
+                st.tracking = true;
+            }
+            let (x, y) = cursor();
+            st.app.pointer_move(x, y);
+            after(st);
+            Some(0)
+        }
+        WM_MOUSELEAVE => {
+            st.tracking = false;
+            st.app.pointer_leave();
+            after(st);
+            Some(0)
+        }
+        WM_LBUTTONDOWN => {
+            SetCapture(hwnd);
+            let (x, y) = cursor();
+            st.app.pointer_down(x, y);
+            after(st);
+            Some(0)
+        }
+        WM_LBUTTONUP => {
+            ReleaseCapture();
+            let (x, y) = cursor();
+            st.app.pointer_up(x, y);
+            after(st);
+            Some(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp >> 16) & 0xFFFF) as u16 as i16 as f32 / 120.0;
+            st.app.wheel(delta);
+            after(st);
+            Some(0)
+        }
+        WM_TIMER => {
+            if wp == TIMER_ID {
+                frame(st);
+            }
+            Some(0)
+        }
+        WM_MEDIA => {
+            drain_media(st);
+            after(st);
+            Some(0)
+        }
+        _ => {
+            if msg == taskbar_created() {
+                tray_add(hwnd);
+                return Some(0);
+            }
+            None
+        }
+    }
+}
+
+fn taskbar_created() -> u32 {
+    thread_local! { static M: u32 = unsafe { RegisterWindowMessageW(w("TaskbarCreated").as_ptr()) }; }
+    M.with(|m| *m)
+}
+
+// ---------------------------------------------------------------------------------------------- tray icon
+
+fn make_icon() -> HICON {
+    use tiny_skia::*;
+    unsafe {
+        let n = 32u32;
+        if let Some(mut pm) = Pixmap::new(n, n) {
+            let mut p = PathBuilder::new();
+            let (x, y, wd, ht, r) = (1.5f32, 9.5f32, 29.0f32, 13.0f32, 6.5f32);
+            let k = r * 0.4477;
+            p.move_to(x + r, y);
+            p.line_to(x + wd - r, y);
+            p.cubic_to(x + wd - k, y, x + wd, y + k, x + wd, y + r);
+            p.line_to(x + wd, y + ht - r);
+            p.cubic_to(x + wd, y + ht - k, x + wd - k, y + ht, x + wd - r, y + ht);
+            p.line_to(x + r, y + ht);
+            p.cubic_to(x + k, y + ht, x, y + ht - k, x, y + ht - r);
+            p.line_to(x, y + r);
+            p.cubic_to(x, y + k, x + k, y, x + r, y);
+            p.close();
+            if let Some(path) = p.finish() {
+                let mut paint = Paint::default();
+                paint.anti_alias = true;
+                paint.set_color_rgba8(245, 245, 250, 255);
+                pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                paint.set_color_rgba8(28, 28, 36, 255);
+                let st = Stroke { width: 1.8, ..Stroke::default() };
+                pm.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            }
+            if let Some(dot) = PathBuilder::from_circle(23.0, 16.0, 3.2) {
+                let mut paint = Paint::default();
+                paint.anti_alias = true;
+                paint.set_color_rgba8(28, 28, 36, 255);
+                pm.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            // premultiplied RGBA -> straight BGRA
+            let mut bgra = vec![0u8; (n * n * 4) as usize];
+            for (d, s) in bgra.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
+                let a = s[3] as u32;
+                let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a / 2) / a).min(255) as u8 };
+                d[0] = un(s[2]);
+                d[1] = un(s[1]);
+                d[2] = un(s[0]);
+                d[3] = s[3];
+            }
+            let color = CreateBitmap(n as i32, n as i32, 1, 32, bgra.as_ptr() as *const _);
+            let mask = CreateBitmap(n as i32, n as i32, 1, 1, null());
+            if !color.is_null() && !mask.is_null() {
+                let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+                let icon = CreateIconIndirect(&info);
+                DeleteObject(color as _);
+                DeleteObject(mask as _);
+                if !icon.is_null() {
+                    return icon;
+                }
+            }
+        }
+        LoadIconW(null_mut(), IDI_APPLICATION)
+    }
+}
+
+unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut d: NOTIFYICONDATAW = std::mem::zeroed();
+    d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    d.hWnd = hwnd;
+    d.uID = 1;
+    d
+}
+
+unsafe fn tray_add(hwnd: HWND) {
+    let mut d = tray_data(hwnd);
+    d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    d.uCallbackMessage = WM_TRAY;
+    d.hIcon = make_icon();
+    for (i, c) in "Dynamic Island".encode_utf16().enumerate() {
+        d.szTip[i] = c;
+    }
+    Shell_NotifyIconW(NIM_ADD, &d);
+}
+
+unsafe fn tray_remove(hwnd: HWND) {
+    let d = tray_data(hwnd);
+    Shell_NotifyIconW(NIM_DELETE, &d);
+}
+
+unsafe fn tray_menu(hwnd: HWND) -> usize {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return 0;
+    }
+    AppendMenuW(menu, MF_STRING, CMD_OPEN, w("Открыть").as_ptr());
+    let flags = if autostart_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
+    AppendMenuW(menu, flags, CMD_AUTOSTART, w("Запускать вместе с Windows").as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, CMD_EXIT, w("Выход").as_ptr());
+    let mut p = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut p);
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_RIGHTALIGN, p.x, p.y, 0, hwnd, null());
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    cmd as usize
+}
+
+// ---------------------------------------------------------------------------------------------- autostart
+
+unsafe fn exe_path() -> String {
+    let mut buf = [0u16; 1024];
+    let n = GetModuleFileNameW(null_mut(), buf.as_mut_ptr(), buf.len() as u32) as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())])
+}
+
+fn autostart_enabled() -> bool {
+    unsafe {
+        let mut key: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w(RUN_KEY).as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return false;
+        }
+        let r = RegQueryValueExW(key, w(RUN_NAME).as_ptr(), null(), null_mut(), null_mut(), null_mut());
+        RegCloseKey(key);
+        r == 0
+    }
+}
+
+fn set_autostart(on: bool) {
+    unsafe {
+        let mut key: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w(RUN_KEY).as_ptr(), 0, KEY_SET_VALUE, &mut key) != 0 {
+            return;
+        }
+        if on {
+            let v = w(&format!("\"{}\"", exe_path()));
+            RegSetValueExW(key, w(RUN_NAME).as_ptr(), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32);
+        } else {
+            RegDeleteValueW(key, w(RUN_NAME).as_ptr());
+        }
+        RegCloseKey(key);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- start
+
+fn message(text: &str) {
+    unsafe {
+        MessageBoxW(null_mut(), w(text).as_ptr(), w("Dynamic Island").as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+pub fn run() {
+    std::panic::set_hook(Box::new(|info| log(&format!("PANIC: {}", info))));
+    unsafe {
+        // only one island
+        let mutex = CreateMutexW(null(), 0, w("Local\\DynamicIslandRs").as_ptr());
+        if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let fonts = match Fonts::system() {
+            Some(f) => f,
+            None => {
+                message("Не найден шрифт Segoe UI в папке Windows\\Fonts.");
+                return;
+            }
+        };
+        let scale = (GetDpiForSystem() as f32 / 96.0).clamp(1.0, 4.0);
+        let screen = (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+
+        let hinst = GetModuleHandleW(null());
+        let class = w("DynamicIslandRs");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            w("Dynamic Island").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        if hwnd.is_null() {
+            message("Не удалось создать окно.");
+            return;
+        }
+
+        let (tx_media, rx_media) = channel::<MediaMsg>();
+        let (tx_cmd, rx_cmd) = channel::<Cmd>();
+        winrt::spawn(hwnd as isize, WM_MEDIA, tx_media, rx_cmd);
+
+        let app = App::new(fonts, scale, screen);
+        ST.with(|c| {
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false });
+        });
+        tray_add(hwnd);
+        log(&format!("started: dpi scale {}, screen {}x{}", scale, screen.2, screen.3));
+        // the first picture
+        ST.with(|c| {
+            if let Some(st) = c.borrow_mut().as_mut() {
+                drain_media(st);
+                frame(st);
+            }
+        });
+
+        let mut m: MSG = std::mem::zeroed();
+        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        if !mutex.is_null() {
+            CloseHandle(mutex);
+        }
+    }
+}

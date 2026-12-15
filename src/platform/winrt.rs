@@ -1,0 +1,217 @@
+//! Media session (what plays now) and system volume. Runs in its own thread.
+//! WinRT / Core Audio come from the `windows` crate, which exists on Windows only; elsewhere this module is an empty stub.
+
+use super::MediaMsg;
+use dynamic_island::media::Cmd;
+use std::sync::mpsc::{Receiver, Sender};
+
+#[cfg(not(windows))]
+pub fn spawn(_hwnd: isize, _msg: u32, _tx: Sender<MediaMsg>, _rx: Receiver<Cmd>) {}
+
+#[cfg(windows)]
+pub fn spawn(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<Cmd>) {
+    let _ = std::thread::Builder::new().name("media".into()).spawn(move || {
+        if let Err(e) = imp::run(hwnd, msg, tx, rx) {
+            super::log(&format!("media thread stopped: {}", e));
+        }
+    });
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::{Cmd, MediaMsg, Receiver, Sender};
+    use dynamic_island::media::{decode_cover, MediaState};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use windows::core::{Interface, Result};
+    use windows::Media::Control::{GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager, GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status};
+    use windows::Storage::Streams::{DataReader, IRandomAccessStream};
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    struct Link {
+        hwnd: isize,
+        msg: u32,
+        tx: Sender<MediaMsg>,
+    }
+
+    impl Link {
+        fn send(&self, m: MediaMsg) {
+            if self.tx.send(m).is_ok() {
+                unsafe {
+                    PostMessageW(self.hwnd, self.msg, 0, 0);
+                }
+            }
+        }
+    }
+
+    unsafe fn open_volume() -> Result<IAudioEndpointVolume> {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let dev = en.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+    }
+
+    pub fn run(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<Cmd>) -> Result<()> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let link = Link { hwnd, msg, tx };
+        let manager = Manager::RequestAsync()?.get()?;
+        let mut endpoint = unsafe { open_volume() }.ok();
+        let mut last_vol = -1.0f32;
+        let mut last_track = String::new();
+        let mut last_state = MediaState::default();
+        let mut round = 0u32;
+        let mut wait = 300u64;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(wait)) {
+                Ok(cmd) => {
+                    let mut cmds = vec![cmd];
+                    while let Ok(c) = rx.try_recv() {
+                        cmds.push(c);
+                    }
+                    for c in cmds {
+                        apply(&manager, endpoint.as_ref(), c);
+                    }
+                    // let the player react before looking at it again
+                    std::thread::sleep(Duration::from_millis(140));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+            round = round.wrapping_add(1);
+            if round % 24 == 0 {
+                // the default sound device may have changed
+                endpoint = unsafe { open_volume() }.ok();
+            }
+            if let Some(v) = &endpoint {
+                if let Ok(x) = unsafe { v.GetMasterVolumeLevelScalar() } {
+                    if (x - last_vol).abs() > 0.004 {
+                        last_vol = x;
+                        link.send(MediaMsg::Volume(x));
+                    }
+                }
+            }
+            let state = read_state(&manager, &mut last_track, &link).unwrap_or_default();
+            if state != last_state {
+                last_state = state.clone();
+                link.send(MediaMsg::State(state));
+            }
+            wait = if last_state.active && last_state.playing { 500 } else { 900 };
+        }
+    }
+
+    fn apply(manager: &Manager, endpoint: Option<&IAudioEndpointVolume>, cmd: Cmd) {
+        if let Cmd::Volume(v) = cmd {
+            if let Some(e) = endpoint {
+                unsafe {
+                    let _ = e.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null());
+                }
+            }
+            return;
+        }
+        let session: Session = match manager.GetCurrentSession() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        match cmd {
+            Cmd::TogglePlay => {
+                let _ = session.TryTogglePlayPauseAsync().and_then(|o| o.get());
+            }
+            Cmd::Next => {
+                let _ = session.TrySkipNextAsync().and_then(|o| o.get());
+            }
+            Cmd::Prev => {
+                let _ = session.TrySkipPreviousAsync().and_then(|o| o.get());
+            }
+            Cmd::SeekMs(ms) => {
+                let start = session.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
+                let _ = session.TryChangePlaybackPositionAsync(start + ms as i64 * 10_000).and_then(|o| o.get());
+            }
+            Cmd::Volume(_) => {}
+        }
+    }
+
+    fn nice_source(id: &str) -> String {
+        let mut s = id.split('!').next().unwrap_or(id).to_string();
+        if let Some(p) = s.strip_suffix(".exe") {
+            s = p.to_string();
+        }
+        if let Some(i) = s.find('_') {
+            s.truncate(i);
+        }
+        if let Some(i) = s.rfind('.') {
+            s = s[i + 1..].to_string();
+        }
+        let mut c = s.chars();
+        match c.next() {
+            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+            None => String::new(),
+        }
+    }
+
+    fn read_state(manager: &Manager, last_track: &mut String, link: &Link) -> Result<MediaState> {
+        let session = match manager.GetCurrentSession() {
+            Ok(s) => s,
+            Err(_) => {
+                if !last_track.is_empty() {
+                    last_track.clear();
+                    link.send(MediaMsg::Cover(None));
+                }
+                return Ok(MediaState::default());
+            }
+        };
+        let props = session.TryGetMediaPropertiesAsync()?.get()?;
+        let title = props.Title()?.to_string();
+        let artist = props.Artist()?.to_string();
+        let album = props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
+
+        // the cover is read only when the track changes
+        let track = format!("{}\u{1}{}\u{1}{}", title, artist, album);
+        if track != *last_track {
+            *last_track = track;
+            let cover = props.Thumbnail().ok().and_then(read_cover);
+            link.send(MediaMsg::Cover(cover));
+        }
+
+        let playing = session.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).map(|s| s == Status::Playing).unwrap_or(false);
+        let tl = session.GetTimelineProperties()?;
+        let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
+        let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
+        let pos = tl.Position().map(|t| t.Duration).unwrap_or(0);
+        let upd = tl.LastUpdatedTime().map(|t| t.UniversalTime).unwrap_or(0);
+        let dur_ms = ((end - start).max(0) / 10_000) as u64;
+        let mut pos100 = (pos - start).max(0);
+        if playing && upd > 0 {
+            // the position was true at `upd`; add the time that has passed since then (FILETIME: 100 ns since 1601)
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| (d.as_nanos() / 100) as i64).unwrap_or(0) + 116_444_736_000_000_000i64;
+            pos100 += (now - upd).clamp(0, 10 * 60 * 60 * 10_000_000i64);
+        }
+        let mut position_ms = (pos100 / 10_000) as u64;
+        if dur_ms > 0 {
+            position_ms = position_ms.min(dur_ms);
+        }
+        let source = session.SourceAppUserModelId().map(|h| nice_source(&h.to_string())).unwrap_or_default();
+        Ok(MediaState { active: !(title.is_empty() && artist.is_empty()), title, artist, album, source, playing, position_ms, duration_ms: dur_ms })
+    }
+
+    fn read_cover(r: windows::Storage::Streams::IRandomAccessStreamReference) -> Option<dynamic_island::media::Cover> {
+        let stream = r.OpenReadAsync().ok()?.get().ok()?;
+        let ras = stream.cast::<IRandomAccessStream>().ok()?;
+        let size = ras.Size().ok()?;
+        if size == 0 || size > 16 * 1024 * 1024 {
+            return None;
+        }
+        let input = ras.GetInputStreamAt(0).ok()?;
+        let reader = DataReader::CreateDataReader(&input).ok()?;
+        reader.LoadAsync(size as u32).ok()?.get().ok()?;
+        let mut buf = vec![0u8; size as usize];
+        reader.ReadBytes(&mut buf).ok()?;
+        decode_cover(&buf)
+    }
+}
