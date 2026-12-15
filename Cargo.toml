@@ -1,0 +1,56 @@
+[package]
+name = "dynamic-island"
+version = "0.1.0"
+edition = "2021"
+description = "Dynamic Island for Windows (stage 1: pill, liquid glass, music player)"
+
+[lib]
+name = "dynamic_island"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dynamic-island"
+path = "src/main.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fakewin)'] }
+
+[dependencies]
+bytemuck = "1"
+tiny-skia = "0.11"
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
+# plain Win32 bindings: they also compile on Linux, so the Windows layer can be type-checked there
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+# WinRT (media session) and Core Audio (volume): only on Windows
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+  "Foundation",
+  "Media_Control",
+  "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+  "Win32_System_WinRT",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
