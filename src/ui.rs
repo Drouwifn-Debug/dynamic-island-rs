@@ -35,6 +35,9 @@ const VOL_X: f32 = 57.0;
 const VOL_W: f32 = 206.0;
 const VOL_Y: f32 = 457.0;
 
+/// no cover: the glass is almost neutral (the colour of the old default accent, a weak mix)
+const NO_TINT: [f32; 4] = [242.0, 242.0, 242.0, 0.03];
+
 const WHITE: [u8; 4] = [255, 255, 255, 255];
 fn white(a: f32) -> [u8; 4] {
     [255, 255, 255, (a.clamp(0.0, 1.0) * 255.0) as u8]
@@ -114,6 +117,9 @@ pub struct RenderStats {
     pub rim_ms: f32,
     pub swap_ms: f32,
     pub max_ms: f32,
+    /// how many times the whole panel (glass + contents) had to be drawn again, and how long that took
+    pub panel_builds: u32,
+    pub panel_ms: f32,
 }
 
 pub struct App {
@@ -137,12 +143,16 @@ pub struct App {
     cover_small: Option<Pixmap>,
     accent: [f32; 3],
     accent_to: [f32; 3],
+    /// colour that tints the glass: r, g, b and how strongly it is mixed in (follows the cover, like the accent)
+    tint: [f32; 4],
+    tint_to: [f32; 4],
     volume: f32,
     eq: f32,
 
     glass: Option<Glass>,
     cache: Option<(u64, Pixmap)>,
     panel: Option<(u64, Pixmap)>,
+    bg: Option<(u64, Pixmap)>,
     cover_id: u32,
     glass_id: u32,
     pending: Option<BackdropRequest>,
@@ -397,7 +407,8 @@ impl App {
         let (l, r, gap) = (22.0f32, 604.0f32, 4.0f32);
         let sum: f32 = widths.iter().sum();
         let pad = (((r - l) - sum - gap * 9.0) / 20.0).clamp(5.0, 12.0);
-        let mut x = l;
+        let total = sum + 20.0 * pad + gap * 9.0;
+        let mut x = l + ((r - l) - total).max(0.0) / 2.0;
         let mut tabs = Vec::new();
         for w in &widths {
             tabs.push((x, w + 2.0 * pad));
@@ -422,11 +433,14 @@ impl App {
             cover_small: None,
             accent: [150.0, 160.0, 215.0],
             accent_to: [150.0, 160.0, 215.0],
+            tint: NO_TINT,
+            tint_to: NO_TINT,
             volume: 0.5,
             eq: 0.0,
             glass: None,
             cache: None,
             panel: None,
+            bg: None,
             cover_id: 0,
             glass_id: 0,
             pending: None,
@@ -472,11 +486,23 @@ impl App {
                     let a = theme::accent_from_rgba(&c.rgba, c.w, c.h);
                     [a[0] as f32, a[1] as f32, a[2] as f32]
                 };
+                self.tint_to = match theme::tint_from_rgba(&c.rgba, c.w, c.h) {
+                    Some(t) => [t[0] as f32, t[1] as f32, t[2] as f32, 0.30],
+                    None => NO_TINT,
+                };
+                // the glass is not on the screen now: take the new colour at once (no panel redraws while it is fading)
+                if matches!(self.phase, Phase::Collapsed | Phase::Wait) {
+                    self.tint = self.tint_to;
+                }
             }
             None => {
                 self.cover_big = None;
                 self.cover_small = None;
                 self.accent_to = [150.0, 160.0, 215.0];
+                self.tint_to = NO_TINT;
+                if matches!(self.phase, Phase::Collapsed | Phase::Wait) {
+                    self.tint = self.tint_to;
+                }
             }
         }
         self.dirty = true;
@@ -872,6 +898,17 @@ impl App {
             }
         }
 
+        for i in 0..4 {
+            let lim = if i == 3 { 0.004 } else { 0.5 };
+            let d = self.tint_to[i] - self.tint[i];
+            if d.abs() > lim {
+                self.tint[i] += d * ka;
+                busy = true;
+            } else {
+                self.tint[i] = self.tint_to[i];
+            }
+        }
+
         // equalizer level
         let eq_to = if self.media.playing { 1.0 } else { 0.0 };
         if (self.eq - eq_to).abs() > 0.01 {
@@ -1057,7 +1094,50 @@ impl App {
         for a in self.accent {
             (a as u8).hash(&mut h);
         }
+        self.tint_q().hash(&mut h);
         h.finish()
+    }
+
+    /// The tint as it counts for the pictures: colour in steps of 6, strength in steps of 2 %, so a slow fade does not
+    /// make the glass be drawn again on every frame.
+    fn tint_q(&self) -> [i32; 4] {
+        let q = |v: f32, st: f32| (v / st).round() as i32;
+        [q(self.tint[0], 6.0), q(self.tint[1], 6.0), q(self.tint[2], 6.0), q(self.tint[3], 0.02)]
+    }
+
+    /// Glass, tint and colour wash: the material under the contents. It changes only with the grab, the cover and the scale,
+    /// so it is kept and the panel starts from a copy of it.
+    fn ensure_bg(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.glass_id, self.glass.is_some(), self.scale.to_bits(), self.tint_q()).hash(&mut h);
+        let key = h.finish();
+        if matches!(&self.bg, Some((k, _)) if *k == key) {
+            return;
+        }
+        let s = self.scale;
+        let (gw, gh) = ((PANEL_W * s).round() as u32, (PANEL_H * s).round() as u32);
+        let mut p = pm(gw, gh);
+        let q = self.tint_q();
+        let [tr, tg, tb] = [q[0] as f32 * 6.0, q[1] as f32 * 6.0, q[2] as f32 * 6.0];
+        let tk = q[3] as f32 * 0.02;
+        // the tint layer: a dark base plus a part of the cover colour (as in the old island)
+        let col = [(11.0 + tr * tk).clamp(0.0, 255.0) as u8, (11.0 + tg * tk).clamp(0.0, 255.0) as u8, (15.0 + tb * tk).clamp(0.0, 255.0) as u8];
+        // glass alpha 55 % -> 167, lighter over bright backdrops, denser over dark ones; no glass: a dense plate
+        let tint_a = match &self.glass {
+            Some(g) => (167.0 * (0.50 + 0.42 * g.luma)).clamp(70.0, 236.0) as u32,
+            None => 234,
+        };
+        compose_glass(&mut p, self.glass.as_ref().map(|g| &g.pix), [9, 9, 12], col, tint_a);
+        // colour wash: two soft glows (top left, bottom right) in the colour of the cover
+        if self.glass.is_some() && tk > 0.1 {
+            let wc = [tr.clamp(0.0, 255.0) as u8, tg.clamp(0.0, 255.0) as u8, tb.clamp(0.0, 255.0) as u8];
+            let k = (tk / 0.30).clamp(0.0, 1.0) * 0.72;
+            let (w, h) = (gw as f32, gh as f32);
+            glow(&mut p, wc, 0.10 * w, 0.06 * h, 1.05 * w, 1.15 * h, k * 150.0 / 255.0);
+            glow(&mut p, wc, 0.92 * w, 1.00 * h, 1.00 * w, 1.00 * h, k * 125.0 / 255.0);
+        }
+        self.bg = Some((key, p));
     }
 
     /// The finished panel (glass, tint, all the contents) at full size. It does not depend on the place or the size of
@@ -1067,25 +1147,18 @@ impl App {
         if matches!(&self.panel, Some((k, _)) if *k == key) {
             return;
         }
-        let s = self.scale;
-        let (gw, gh) = ((PANEL_W * s).round() as u32, (PANEL_H * s).round() as u32);
-        let mut p = pm(gw, gh);
-        p.fill(Color::from_rgba8(9, 9, 12, 255));
-        let (mut tint_a, mut mixk) = (0.92f32, 0.0f32);
-        if let Some(g) = &self.glass {
-            p.draw_pixmap(0, 0, g.pix.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-            tint_a = (0.5 + 0.4 * g.luma).clamp(0.5, 0.88);
-            mixk = 0.10;
-        }
-        let acc = [self.accent[0] as u8, self.accent[1] as u8, self.accent[2] as u8];
-        let t = theme::mix3([13, 13, 19], acc, mixk);
-        if let Some(rect) = Rect::from_xywh(0.0, 0.0, gw as f32, gh as f32) {
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(t[0], t[1], t[2], (tint_a * 255.0) as u8);
-            p.fill_rect(rect, &paint, Transform::identity(), None);
-        }
+        let t_panel = std::time::Instant::now();
+        self.ensure_bg();
+        let mut p = match &self.bg {
+            Some((_, b)) => b.clone(),
+            None => return,
+        };
         self.draw_panel(&mut p, 0.0, 0.0);
+        // the shine of the glass above the contents: light at the top, a little at the bottom
+        shine(&mut p, &[(0.0, 0.204), (0.32, 0.047), (0.6, 0.0), (1.0, 0.063)]);
         self.panel = Some((key, p));
+        self.stats.panel_builds += 1;
+        self.stats.panel_ms += t_panel.elapsed().as_secs_f32() * 1000.0;
     }
 
     /// Shadow, body and contents, without the rim light. `po` = opacity of the panel, `pa` = opacity of the pill contents.
@@ -1307,12 +1380,13 @@ impl App {
 
         // ---- right card
         if let Some(p) = rrect(x(330.0), y(62.0), 303.0 * s, 436.0 * s, 28.0 * s) {
-            fill(pm, &p, white(0.075), None);
-            stroke(pm, &p, white(0.09), 1.0 * s, false, None);
+            fill(pm, &p, [0, 0, 0, 56], None);
+            stroke(pm, &p, white(0.12), 1.0 * s, false, None);
         }
         let (cl, cw) = (354.0f32, 256.0f32);
         if m.active {
-            self.fonts.draw(pm, "СЕЙЧАС ИГРАЕТ", x(cl), y(98.0), 11.0 * s, [acc[0], acc[1], acc[2], 230], true);
+            let lab = theme::mix3(acc, [255, 255, 255], 0.55);
+            self.fonts.draw(pm, "СЕЙЧАС ИГРАЕТ", x(cl), y(98.0), 11.0 * s, [lab[0], lab[1], lab[2], 235], true);
             let lines = self.fonts.wrap(&title, 22.0 * s, true, cw * s, 3);
             let mut by = 134.0;
             for l in &lines {
@@ -1327,17 +1401,17 @@ impl App {
             }
             if !m.album.is_empty() {
                 let a = self.fonts.fit(&m.album, 13.0 * s, false, cw * s);
-                self.fonts.draw(pm, &a, x(cl), y(by), 13.0 * s, white(0.50), false);
+                self.fonts.draw(pm, &a, x(cl), y(by), 13.0 * s, white(0.66), false);
                 by += 22.0;
             }
             if !m.source.is_empty() {
                 let a = self.fonts.fit(&m.source, 12.0 * s, false, cw * s);
-                self.fonts.draw(pm, &a, x(cl), y(by), 12.0 * s, white(0.38), false);
+                self.fonts.draw(pm, &a, x(cl), y(by), 12.0 * s, white(0.52), false);
             }
             let note = self.fonts.wrap("Текст песен появится здесь в одном из следующих обновлений.", 12.5 * s, false, cw * s, 3);
             let mut ny = 450.0;
             for l in &note {
-                self.fonts.draw(pm, l, x(cl), y(ny), 12.5 * s, white(0.32), false);
+                self.fonts.draw(pm, l, x(cl), y(ny), 12.5 * s, white(0.52), false);
                 ny += 18.0;
             }
         } else {

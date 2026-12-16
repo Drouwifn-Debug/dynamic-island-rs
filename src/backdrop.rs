@@ -64,8 +64,8 @@ pub fn prepare(raw: &[u8], w: usize, h: usize, hole: Option<Hole>, down: usize) 
             small[o + 2] = acc[2] / area;
         }
     }
-    // a light blur (two box passes of radius 1 each way), so the lens does not show single pixels
-    for _ in 0..2 {
+    // a light blur (three box passes of radius 1 each way), so the lens does not show single pixels
+    for _ in 0..3 {
         small = box_blur_1(&small, ow, oh);
     }
 
@@ -75,7 +75,7 @@ pub fn prepare(raw: &[u8], w: usize, h: usize, hole: Option<Hole>, down: usize) 
     for i in 0..ow * oh {
         let (r, g, b) = (small[i * 3], small[i * 3 + 1], small[i * 3 + 2]);
         let l = 0.299 * r + 0.587 * g + 0.114 * b;
-        let sat = 1.25;
+        let sat = 1.3;
         let (r, g, b) = (l + (r - l) * sat, l + (g - l) * sat, l + (b - l) * sat);
         out[i * 4] = r.clamp(0.0, 255.0) as u8;
         out[i * 4 + 1] = g.clamp(0.0, 255.0) as u8;

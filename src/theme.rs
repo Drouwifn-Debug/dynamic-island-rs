@@ -61,3 +61,48 @@ pub fn mix3(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
     [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
 }
+
+/// The colour that tints the glass (the old "Get-Tint"): the cover is shrunk to 8x8, saturated mid-bright pixels count more,
+/// very dark covers are lifted a little so the glass still gets some colour.
+pub fn tint_from_rgba(rgba: &[u8], w: usize, h: usize) -> Option<[u8; 3]> {
+    if w < 2 || h < 2 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let (mut sr, mut sg, mut sb, mut sw) = (0f64, 0f64, 0f64, 0f64);
+    for cy in 0..8 {
+        for cx in 0..8 {
+            let (x0, x1) = (cx * w / 8, ((cx + 1) * w / 8).max(cx * w / 8 + 1).min(w));
+            let (y0, y1) = (cy * h / 8, ((cy + 1) * h / 8).max(cy * h / 8 + 1).min(h));
+            let (mut r, mut g, mut b, mut n) = (0f64, 0f64, 0f64, 0f64);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * w + x) * 4;
+                    r += rgba[i] as f64;
+                    g += rgba[i + 1] as f64;
+                    b += rgba[i + 2] as f64;
+                    n += 1.0;
+                }
+            }
+            let (r, g, b) = (r / n, g / n, b / n);
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            let wt = (0.08 + ((mx - mn) / 255.0) * (1.0 - (mx - 150.0).abs() / 220.0)).max(0.02);
+            sr += r * wt;
+            sg += g * wt;
+            sb += b * wt;
+            sw += wt;
+        }
+    }
+    if sw <= 0.0 {
+        return None;
+    }
+    let (mut r, mut g, mut b) = (sr / sw, sg / sw, sb / sw);
+    let m = r.max(g).max(b);
+    if m < 90.0 && m > 0.0 {
+        let k = 90.0 / m;
+        r *= k;
+        g *= k;
+        b *= k;
+    }
+    Some([r.min(255.0) as u8, g.min(255.0) as u8, b.min(255.0) as u8])
+}

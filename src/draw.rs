@@ -220,3 +220,93 @@ fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horiz: boo
         }
     }
 }
+
+// ---- the glass material, drawn by hand: gradients over the whole panel are slow in the generic pipeline ----
+
+/// Base colour, the glass picture over it (if any) and the tint over both, in one pass. Everything ends up opaque.
+/// `glass` must have the same size as `out`; `ta` is the opacity of the tint, 0..=255.
+pub fn compose_glass(out: &mut Pixmap, glass: Option<&Pixmap>, base: [u8; 3], tint: [u8; 3], ta: u32) {
+    let ta = ta.min(255);
+    let ita = 255 - ta;
+    let t = [tint[0] as u32 * ta, tint[1] as u32 * ta, tint[2] as u32 * ta];
+    match glass {
+        Some(g) if g.width() == out.width() && g.height() == out.height() => {
+            let b = [base[0] as u32, base[1] as u32, base[2] as u32];
+            for (d, s) in out.data_mut().chunks_exact_mut(4).zip(g.data().chunks_exact(4)) {
+                let inv = 255 - s[3] as u32;
+                for c in 0..3 {
+                    let v = s[c] as u32 + b[c] * inv / 255;
+                    d[c] = ((v.min(255) * ita + t[c]) / 255) as u8;
+                }
+                d[3] = 255;
+            }
+        }
+        _ => {
+            let v = [
+                ((base[0] as u32 * ita + t[0]) / 255) as u8,
+                ((base[1] as u32 * ita + t[1]) / 255) as u8,
+                ((base[2] as u32 * ita + t[2]) / 255) as u8,
+            ];
+            for d in out.data_mut().chunks_exact_mut(4) {
+                d[0] = v[0];
+                d[1] = v[1];
+                d[2] = v[2];
+                d[3] = 255;
+            }
+        }
+    }
+}
+
+/// A soft elliptical glow: `col` fades from `peak` (0..1) in the centre `(cx, cy)` to nothing at the radii `(rx, ry)`.
+/// The picture under it must be opaque.
+pub fn glow(out: &mut Pixmap, col: [u8; 3], cx: f32, cy: f32, rx: f32, ry: f32, peak: f32) {
+    let (w, h) = (out.width() as usize, out.height() as usize);
+    let nx2: Vec<f32> = (0..w).map(|x| ((x as f32 + 0.5 - cx) / rx).powi(2)).collect();
+    let c = [col[0] as u32, col[1] as u32, col[2] as u32];
+    let data = out.data_mut();
+    for y in 0..h {
+        let ny2 = ((y as f32 + 0.5 - cy) / ry).powi(2);
+        if ny2 >= 1.0 {
+            continue;
+        }
+        let row = &mut data[y * w * 4..(y + 1) * w * 4];
+        for (px, n) in row.chunks_exact_mut(4).zip(nx2.iter()) {
+            let d2 = n + ny2;
+            if d2 >= 1.0 {
+                continue;
+            }
+            let ia = ((1.0 - d2.sqrt()) * peak * 256.0) as u32;
+            let inv = 256 - ia;
+            px[0] = ((px[0] as u32 * inv + c[0] * ia) >> 8) as u8;
+            px[1] = ((px[1] as u32 * inv + c[1] * ia) >> 8) as u8;
+            px[2] = ((px[2] as u32 * inv + c[2] * ia) >> 8) as u8;
+        }
+    }
+}
+
+/// White shine over the whole panel, a vertical gradient: `stops` are (position 0..1, opacity 0..1). Needs an opaque picture.
+pub fn shine(out: &mut Pixmap, stops: &[(f32, f32)]) {
+    let (w, h) = (out.width() as usize, out.height() as usize);
+    let data = out.data_mut();
+    for y in 0..h {
+        let t = (y as f32 + 0.5) / h as f32;
+        let mut a = stops.last().map(|s| s.1).unwrap_or(0.0);
+        for k in 1..stops.len() {
+            if t <= stops[k].0 {
+                let (p0, a0) = stops[k - 1];
+                let (p1, a1) = stops[k];
+                a = a0 + (a1 - a0) * ((t - p0) / (p1 - p0).max(1e-6)).clamp(0.0, 1.0);
+                break;
+            }
+        }
+        let ia = (a * 256.0) as u32;
+        if ia == 0 {
+            continue;
+        }
+        for px in data[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4) {
+            px[0] = (px[0] as u32 + (((255 - px[0] as u32) * ia) >> 8)) as u8;
+            px[1] = (px[1] as u32 + (((255 - px[1] as u32) * ia) >> 8)) as u8;
+            px[2] = (px[2] as u32 + (((255 - px[2] as u32) * ia) >> 8)) as u8;
+        }
+    }
+}
