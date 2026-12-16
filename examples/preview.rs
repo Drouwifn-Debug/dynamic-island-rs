@@ -169,6 +169,7 @@ fn main() {
     eprintln!("lens + snapshot: {:?}", t0.elapsed());
     assert_eq!(app.phase(), Phase::Opening);
     let mut k = 0;
+    let _ = app.take_stats();
     let mut worst = std::time::Duration::ZERO;
     let mut total = std::time::Duration::ZERO;
     for step in 0..48 {
@@ -184,6 +185,9 @@ fn main() {
         }
     }
     eprintln!("opening animation: avg {:?}, worst {:?} per frame", total / 48, worst);
+    let st = app.take_stats();
+    let n = st.frames.max(1) as f32;
+    eprintln!("  per frame: build {:.2} ms, rim {:.2} ms, swap {:.2} ms (max {:.1})", st.build_ms / n, st.rim_ms / n, st.swap_ms / n, st.max_ms);
     run(&mut app, 0.6, Some((center.0 + (10.0 * scale) as i32, (200.0 * scale) as i32)));
     let t0 = std::time::Instant::now();
     for _ in 0..10 {

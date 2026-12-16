@@ -7,8 +7,9 @@ use dynamic_island::text::Fonts;
 use dynamic_island::ui::{App, Frame};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::*;
@@ -21,8 +22,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_MEDIA: u32 = WM_APP + 1;
+const WM_FRAME: u32 = WM_APP + 3;
 const WM_TRAY: u32 = WM_APP + 2;
 const TIMER_ID: usize = 1;
+/// timer_ms value that means: frames are paced by the screen refresh (the pacer thread), not by a timer
+const PACED: u32 = 1;
+static PACE_ON: AtomicBool = AtomicBool::new(false);
+static PACE_PENDING: AtomicBool = AtomicBool::new(false);
 const CMD_AUTOSTART: usize = 1;
 const CMD_OPEN: usize = 3;
 const CMD_EXIT: usize = 2;
@@ -93,6 +99,11 @@ struct State {
     timer_ms: u32,
     tracking: bool,
     shown: bool,
+    scale: f32,
+    pacer: Option<std::thread::Thread>,
+    anim_start: Option<Instant>,
+    anim_frames: u32,
+    anim_present_ms: f32,
 }
 
 thread_local! {
@@ -184,8 +195,65 @@ unsafe fn after(st: &mut State) {
     schedule(st);
 }
 
+fn start_anim(st: &mut State) {
+    st.anim_start = Some(Instant::now());
+    st.anim_frames = 0;
+    st.anim_present_ms = 0.0;
+    let _ = st.app.take_stats();
+}
+
+/// Writes how the animation went (frames per second and where the time was spent) to the log.
+fn end_anim(st: &mut State) {
+    if let Some(t0) = st.anim_start.take() {
+        if st.anim_frames >= 12 {
+            let secs = t0.elapsed().as_secs_f32().max(0.001);
+            let stt = st.app.take_stats();
+            let n = stt.frames.max(1) as f32;
+            let fr = st.anim_frames as f32;
+            log(&format!(
+                "animation: {} frames in {:.0} ms = {:.0} fps | draw {:.1} ms (body {:.1}, rim {:.1}, swap {:.1}) worst {:.0} | present {:.1} ms | scale {:.2}",
+                st.anim_frames,
+                secs * 1000.0,
+                fr / secs,
+                (stt.build_ms + stt.rim_ms) / n,
+                stt.build_ms / n,
+                stt.rim_ms / n,
+                stt.swap_ms / n,
+                stt.max_ms,
+                st.anim_present_ms / fr,
+                st.scale
+            ));
+        }
+    }
+}
+
 unsafe fn schedule(st: &mut State) {
-    match st.app.next_tick_ms() {
+    let want = st.app.next_tick_ms();
+    let paced = matches!(want, Some(ms) if ms <= 16) && st.pacer.is_some();
+    if paced {
+        if st.timer_ms != PACED {
+            if st.timer_ms > PACED {
+                KillTimer(st.hwnd, TIMER_ID);
+            }
+            if st.timer_ms == 0 {
+                st.last = Instant::now();
+            }
+            st.timer_ms = PACED;
+            start_anim(st);
+            PACE_PENDING.store(false, Ordering::Release);
+            PACE_ON.store(true, Ordering::Release);
+            if let Some(t) = &st.pacer {
+                t.unpark();
+            }
+        }
+        return;
+    }
+    if st.timer_ms == PACED {
+        PACE_ON.store(false, Ordering::Release);
+        end_anim(st);
+        st.timer_ms = 0;
+    }
+    match want {
         Some(ms) => {
             // the timer of Windows is not finer than ~15.6 ms; 10 ms gives 64 frames per second
             let ms = if ms <= 16 { 10 } else { ms };
@@ -213,7 +281,12 @@ unsafe fn frame(st: &mut State) {
     let changed = st.app.tick(dt, Some(cursor()));
     if changed || !st.shown {
         let f = st.app.render();
+        let tp = Instant::now();
         present(st, &f);
+        if st.anim_start.is_some() {
+            st.anim_frames += 1;
+            st.anim_present_ms += tp.elapsed().as_secs_f32() * 1000.0;
+        }
     }
     after(st);
 }
@@ -231,6 +304,10 @@ unsafe fn drain_media(st: &mut State) {
 // ---------------------------------------------------------------------------------------------- window procedure
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_FRAME {
+        // always release the pacer, even if this frame cannot be drawn right now
+        PACE_PENDING.store(false, Ordering::Release);
+    }
     if msg == WM_DESTROY {
         tray_remove(hwnd);
         PostQuitMessage(0);
@@ -325,6 +402,12 @@ unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) 
             let delta = ((wp >> 16) & 0xFFFF) as u16 as i16 as f32 / 120.0;
             st.app.wheel(delta);
             after(st);
+            Some(0)
+        }
+        WM_FRAME => {
+            if st.timer_ms == PACED {
+                frame(st);
+            }
             Some(0)
         }
         WM_TIMER => {
@@ -561,9 +644,28 @@ pub fn run() {
         let (tx_cmd, rx_cmd) = channel::<Cmd>();
         winrt::spawn(hwnd as isize, WM_MEDIA, tx_media, rx_cmd);
 
+        // the pacer: wakes the interface once per screen refresh, but only while something moves
+        let hw = hwnd as isize;
+        let pacer = std::thread::Builder::new()
+            .name("pacer".into())
+            .spawn(move || loop {
+                while !PACE_ON.load(Ordering::Acquire) {
+                    std::thread::park();
+                }
+                let hr = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                if hr < 0 {
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                if PACE_ON.load(Ordering::Acquire) && !PACE_PENDING.swap(true, Ordering::AcqRel) {
+                    PostMessageW(hw as HWND, WM_FRAME, 0, 0);
+                }
+            })
+            .ok()
+            .map(|h| h.thread().clone());
+
         let app = App::new(fonts, scale, screen);
         ST.with(|c| {
-            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false });
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0 });
         });
         tray_add(hwnd);
         log(&format!("started: dpi scale {}, screen {}x{}", scale, screen.2, screen.3));

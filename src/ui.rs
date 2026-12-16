@@ -106,6 +106,16 @@ struct Glass {
     luma: f32,
 }
 
+/// How long drawing took (milliseconds, summed over `frames`): the platform writes it to the log.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct RenderStats {
+    pub frames: u32,
+    pub build_ms: f32,
+    pub rim_ms: f32,
+    pub swap_ms: f32,
+    pub max_ms: f32,
+}
+
 pub struct App {
     fonts: Fonts,
     scale: f32,
@@ -150,6 +160,7 @@ pub struct App {
     dirty: bool,
     busy: bool,
     last_key: u64,
+    stats: RenderStats,
 }
 
 fn norm(v: (f32, f32)) -> (f32, f32) {
@@ -181,6 +192,138 @@ fn cover_pix(c: &Cover, size: u32) -> Option<Pixmap> {
 fn fmt_time(ms: f32) -> String {
     let s = (ms.max(0.0) / 1000.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// The body of the island: a flat dark colour with the finished panel faded over it by `po`, cut to a rounded rectangle.
+/// The inside is plain row copying (fast); only the thin edge is smoothed pixel by pixel.
+#[allow(clippy::too_many_arguments)]
+fn draw_body(out: &mut Pixmap, panel: Option<&Pixmap>, left: i32, top: i32, po: f32, flat: [u8; 3], ix: f32, iy: f32, w: f32, h: f32, r: f32) {
+    let (fw, fh) = (out.width() as i32, out.height() as i32);
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let (cx, cy) = (ix + w * 0.5, iy + h * 0.5);
+    let (hx, hy) = (w * 0.5 - r, h * 0.5 - r);
+    let pq = (po.clamp(0.0, 1.0) * 256.0).round() as i32;
+    let f = [flat[0] as i32, flat[1] as i32, flat[2] as i32];
+    let (pw, ph) = panel.map(|p| (p.width() as i32, p.height() as i32)).unwrap_or((0, 0));
+    let src_data = panel.map(|p| p.data());
+    let dst = out.data_mut();
+
+    // colour of the body at one pixel
+    let body_at = |x: i32, y: i32| -> [i32; 3] {
+        match src_data {
+            Some(sd) if pq > 0 => {
+                let sx = (x - left).clamp(0, pw - 1);
+                let sy = (y - top).clamp(0, ph - 1);
+                let o = ((sy * pw + sx) * 4) as usize;
+                [f[0] + (((sd[o] as i32 - f[0]) * pq) >> 8), f[1] + (((sd[o + 1] as i32 - f[1]) * pq) >> 8), f[2] + (((sd[o + 2] as i32 - f[2]) * pq) >> 8)]
+            }
+            _ => f,
+        }
+    };
+    // half width of the shape at the height y
+    let half_at = |y: f32| -> f32 {
+        let dy = (y - cy).abs();
+        if dy > h * 0.5 {
+            0.0
+        } else if dy <= hy {
+            w * 0.5
+        } else {
+            let t = dy - hy;
+            hx + (r * r - t * t).max(0.0).sqrt()
+        }
+    };
+
+    let y0 = (iy.floor() as i32 - 1).max(0);
+    let y1 = ((iy + h).ceil() as i32 + 1).min(fh);
+    let xa = (ix.floor() as i32 - 1).max(0);
+    let xb = ((ix + w).ceil() as i32 + 1).min(fw);
+    for y in y0..y1 {
+        let fy = y as f32;
+        let hw = half_at(fy).min(half_at(fy + 1.0)) - 1.5;
+        let (sl, sr) = if hw > 0.0 { (((cx - hw).ceil() as i32).clamp(xa, xb), ((cx + hw).floor() as i32).clamp(xa, xb)) } else { (xb, xb) };
+        let row = (y * fw) as usize * 4;
+        // inside: no smoothing needed
+        if sr > sl {
+            match src_data {
+                Some(sd) if pq > 0 => {
+                    let sy = (y - top).clamp(0, ph - 1);
+                    let (ol, or) = (sl.max(left), sr.min(left + pw));
+                    if or <= ol {
+                        for x in sl..sr {
+                            let c = body_at(x, y);
+                            let o = row + x as usize * 4;
+                            dst_px(&mut dst[o..o + 4], c);
+                        }
+                    } else {
+                        for x in sl..ol {
+                            let c = body_at(x, y);
+                            let o = row + x as usize * 4;
+                            dst_px(&mut dst[o..o + 4], c);
+                        }
+                        let n = (or - ol) as usize;
+                        let so = ((sy * pw + (ol - left)) * 4) as usize;
+                        let dd = &mut dst[row + ol as usize * 4..row + (ol as usize + n) * 4];
+                        let ss = &sd[so..so + n * 4];
+                        if pq >= 256 {
+                            dd.copy_from_slice(ss);
+                        } else {
+                            for (dp, sp) in dd.chunks_exact_mut(4).zip(ss.chunks_exact(4)) {
+                                dp[0] = (f[0] + (((sp[0] as i32 - f[0]) * pq) >> 8)) as u8;
+                                dp[1] = (f[1] + (((sp[1] as i32 - f[1]) * pq) >> 8)) as u8;
+                                dp[2] = (f[2] + (((sp[2] as i32 - f[2]) * pq) >> 8)) as u8;
+                                dp[3] = 255;
+                            }
+                        }
+                        for x in or..sr {
+                            let c = body_at(x, y);
+                            let o = row + x as usize * 4;
+                            dst_px(&mut dst[o..o + 4], c);
+                        }
+                    }
+                }
+                _ => {
+                    for p in dst[row + sl as usize * 4..row + sr as usize * 4].chunks_exact_mut(4) {
+                        p[0] = flat[0];
+                        p[1] = flat[1];
+                        p[2] = flat[2];
+                        p[3] = 255;
+                    }
+                }
+            }
+        }
+        // the edge: coverage from the distance to the rounded rectangle
+        let mut edge = |x: i32| {
+            let (px, py) = (x as f32 + 0.5, fy + 0.5);
+            let qx = (px - cx).abs() - hx;
+            let qy = (py - cy).abs() - hy;
+            let sdf = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+            let cov = (0.5 - sdf).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                return;
+            }
+            let c = body_at(x, y);
+            let o = row + x as usize * 4;
+            let ic = ((1.0 - cov) * 256.0) as i32;
+            let cv = 256 - ic;
+            for k in 0..3 {
+                dst[o + k] = ((c[k] * cv + dst[o + k] as i32 * ic) >> 8).clamp(0, 255) as u8;
+            }
+            dst[o + 3] = ((255 * cv + dst[o + 3] as i32 * ic) >> 8).clamp(0, 255) as u8;
+        };
+        for x in xa..sl.min(xb) {
+            edge(x);
+        }
+        for x in sr.max(xa)..xb {
+            edge(x);
+        }
+    }
+}
+
+fn dst_px(d: &mut [u8], c: [i32; 3]) {
+    d[0] = c[0].clamp(0, 255) as u8;
+    d[1] = c[1].clamp(0, 255) as u8;
+    d[2] = c[2].clamp(0, 255) as u8;
+    d[3] = 255;
 }
 
 /// RGBA <-> BGRA in place.
@@ -221,12 +364,16 @@ fn draw_shadow(out: &mut Pixmap, ix: f32, iy: f32, w: f32, h: f32, r: f32, e: f3
         })
         .collect();
     let (x0, x1) = ((ix + r).max(0.0) as usize, (ix + w - r).max(0.0) as usize);
+    // the shadow reaches only so far: do not touch the rest of the (possibly much bigger) frame
+    let reach = (lerp(5.0, 14.0, e) * 3.0 + lerp(3.0, 10.0, e)) * s + 8.0;
+    let (ya, yb) = (((iy - reach).floor().max(0.0)) as usize, (((iy + h + reach).ceil()).max(0.0) as usize).min(fh));
+    let (xa, xb) = (((ix - reach).floor().max(0.0)) as usize, (((ix + w + reach).ceil()).max(0.0) as usize).min(fw));
     let data = out.data_mut();
-    for y in 0..fh {
+    for y in ya..yb {
         let sy = ((y as f32 + 0.5) / q - 0.5).clamp(0.0, (sh - 1) as f32 - 0.001);
         let (r0, fy) = (sy as usize, sy.fract());
         let skip = (y as f32) >= iy + r && (y as f32) < iy + h - r;
-        for x in 0..fw {
+        for x in xa..xb {
             if skip && x >= x0 && x < x1 {
                 continue;
             }
@@ -295,6 +442,7 @@ impl App {
             dirty: true,
             busy: false,
             last_key: 0,
+            stats: RenderStats::default(),
         };
         a.w.tune(0.38, 0.8);
         a.h.tune(0.38, 0.8);
@@ -343,6 +491,10 @@ impl App {
             self.volume = v;
             self.dirty = true;
         }
+    }
+
+    pub fn take_stats(&mut self) -> RenderStats {
+        std::mem::take(&mut self.stats)
     }
 
     pub fn phase(&self) -> Phase {
@@ -832,10 +984,16 @@ impl App {
         let hd = self.h.x.max(12.0);
         let (wpx, hpx) = (wd * s, hd * s);
         let m = MARGIN * s;
-        let fx = (cx - wpx * 0.5 - m).floor();
-        let fy = (top - m).floor();
-        let fw = (wpx + 2.0 * m).ceil() as u32 + 2;
-        let fh = (hpx + 2.0 * m + 14.0 * s).ceil() as u32 + 2;
+        // While the panel opens, is open and closes, the window keeps ONE size (Windows reallocates the surface of a
+        // layered window every time its size changes, and that is slow). Otherwise it hugs the pill.
+        let fixed = matches!(self.phase, Phase::Opening | Phase::Open | Phase::Closing);
+        let (fx, fy, fw, fh) = if fixed {
+            let fw = ((PANEL_W * 1.08 + 2.0 * MARGIN) * s).ceil() as u32 + 2;
+            let fh = ((PANEL_H * 1.08 + 2.0 * MARGIN + 14.0) * s).ceil() as u32 + 2;
+            ((cx - fw as f32 / 2.0).floor(), (top - m).floor(), fw, fh)
+        } else {
+            ((cx - wpx * 0.5 - m).floor(), (top - m).floor(), (wpx + 2.0 * m).ceil() as u32 + 2, (hpx + 2.0 * m + 14.0 * s).ceil() as u32 + 2)
+        };
         let ix = cx - wpx * 0.5 - fx;
         let iy = top - fy;
 
@@ -858,18 +1016,26 @@ impl App {
             Some((k, p)) if cacheable && *k == key => Some(p.clone()),
             _ => None,
         };
+        let t0 = std::time::Instant::now();
         let mut out = match cached {
             Some(p) => p,
             None => {
                 let mut p = self.build(fw, fh, ix, iy, wpx, hpx, r, e, ga, pa);
+                let t1 = std::time::Instant::now();
                 swap_rb(&mut p);
+                self.stats.swap_ms += t1.elapsed().as_secs_f32() * 1000.0;
                 self.cache = if cacheable { Some((key, p.clone())) } else { None };
                 p
             }
         };
+        let t2 = std::time::Instant::now();
+        self.stats.build_ms += (t2 - t0).as_secs_f32() * 1000.0;
 
         let rim = if self.glass.is_some() { ga.max(e * 0.8) } else { e * 0.8 };
         self.draw_rim(&mut out, ix, iy, wpx, hpx, r, rim);
+        self.stats.rim_ms += t2.elapsed().as_secs_f32() * 1000.0;
+        self.stats.frames += 1;
+        self.stats.max_ms = self.stats.max_ms.max(t0.elapsed().as_secs_f32() * 1000.0);
         let bgra = out.take();
         Frame { x: fx as i32, y: fy as i32, w: fw, h: fh, bgra }
     }
@@ -927,20 +1093,16 @@ impl App {
     fn build(&mut self, fw: u32, fh: u32, ix: f32, iy: f32, wpx: f32, hpx: f32, r: f32, e: f32, po: f32, pa: f32) -> Pixmap {
         let s = self.scale;
         let mut out = pm(fw, fh);
-        let path = match rrect(ix, iy, wpx, hpx, r) {
-            Some(p) => p,
-            None => return out,
-        };
         draw_shadow(&mut out, ix, iy, wpx, hpx, r, e, s);
-        fill(&mut out, &path, [13, 13, 18, 255], None);
         if po > 0.003 {
             self.ensure_panel();
-            if let Some((_, p)) = &self.panel {
-                let left = (ix + wpx * 0.5 - p.width() as f32 * 0.5).round();
-                let sh = Pattern::new(p.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, po, Transform::from_translate(left, iy.round()));
-                fill_shader(&mut out, &path, sh, None);
-            }
         }
+        let panel = if po > 0.003 { self.panel.as_ref().map(|(_, p)| p) } else { None };
+        let (left, top) = match panel {
+            Some(p) => ((ix + wpx * 0.5 - p.width() as f32 * 0.5).round() as i32, iy.round() as i32),
+            None => (0, 0),
+        };
+        draw_body(&mut out, panel, left, top, po, [13, 13, 18], ix, iy, wpx, hpx, r);
         if pa > 0.01 {
             self.draw_pill(&mut out, ix, iy, wpx, hpx, pa);
         }
