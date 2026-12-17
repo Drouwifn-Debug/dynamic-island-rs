@@ -2,6 +2,7 @@
 //!   cargo run --release --example preview -- <out_dir> [scale]
 
 use dynamic_island::media::{Cmd, Cover, MediaState};
+use dynamic_island::pill::{Battery, Clock, IdleText, MusicText};
 use dynamic_island::text::Fonts;
 use dynamic_island::ui::{App, Frame, Phase};
 
@@ -108,17 +109,129 @@ fn crop(img: &image::RgbImage, scale: f32) -> image::RgbImage {
     image::imageops::crop_imm(img, x0, 0, w, h.min(img.height())).to_image()
 }
 
+fn fonts() -> Fonts {
+    let rd = |p: &str| std::fs::read(p).unwrap();
+    Fonts::from_data(
+        vec![rd("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"), rd("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")],
+        vec![rd("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf")],
+    )
+    .unwrap()
+}
+
+/// Only the pill (and a bit around it).
+fn crop_pill(img: &image::RgbImage, scale: f32) -> image::RgbImage {
+    let w = (440.0 * scale) as u32;
+    let h = (56.0 * scale) as u32;
+    let x0 = (img.width() - w) / 2;
+    image::imageops::crop_imm(img, x0, 0, w, h).to_image()
+}
+
+/// Every mode of the pill, one under another, in one picture.
+fn pills(desk: &(usize, usize, Vec<u8>), scale: f32, out: &str) {
+    let mut app = App::new(fonts(), scale, (0, 0, desk.0 as i32, desk.1 as i32));
+    app.auto_collapse = false;
+    app.set_clock(Clock { hour: 21, minute: 7, weekday: 3, day: 16, month: 12 });
+    let center = (desk.0 as i32 / 2, (24.0 * scale) as i32);
+    let mut strips: Vec<image::RgbImage> = Vec::new();
+    let run = |app: &mut App, secs: f32, cursor: Option<(i32, i32)>| {
+        for _ in 0..(secs * 60.0).round() as i32 {
+            app.tick(1.0 / 60.0, cursor);
+        }
+    };
+    let shot = |app: &mut App, strips: &mut Vec<image::RgbImage>| {
+        let f = app.render();
+        strips.push(crop_pill(&composite(desk, &f), scale));
+    };
+    let song = |t: &str, a: &str, playing: bool| MediaState { active: true, title: t.into(), artist: a.into(), album: String::new(), source: "Spotify".into(), playing, position_ms: 1000, duration_ms: 200_000 };
+
+    run(&mut app, 0.6, None);
+    shot(&mut app, &mut strips); // 1 rest
+    run(&mut app, 0.6, Some(center));
+    shot(&mut app, &mut strips); // 2 rest, pointer on the pill (the time)
+    run(&mut app, 0.5, None);
+    let mut o = app.pill_options();
+    o.idle_text = IdleText::Clock;
+    app.set_pill_options(o);
+    run(&mut app, 0.6, None);
+    shot(&mut app, &mut strips); // 3 clock
+    o.idle_text = IdleText::Date;
+    app.set_pill_options(o);
+    run(&mut app, 0.6, None);
+    shot(&mut app, &mut strips); // 4 date
+    o.idle_text = IdleText::Hover;
+    app.set_pill_options(o);
+
+    app.set_media(song("Blinding Lights", "The Weeknd", true));
+    app.set_cover(Some(fake_cover()));
+    run(&mut app, 0.9, None);
+    shot(&mut app, &mut strips); // 5 playing
+    app.set_media(song("Blinding Lights", "The Weeknd", false));
+    run(&mut app, 0.9, None);
+    shot(&mut app, &mut strips); // 6 paused
+    app.set_media(song("A very long title of a song that does not fit into the pill at all", "Some Artist", true));
+    run(&mut app, 0.9, None);
+    shot(&mut app, &mut strips); // 7 long title
+    o.music_text = MusicText::Both;
+    app.set_pill_options(o);
+    app.set_media(song("Hey", "Me", true));
+    run(&mut app, 0.9, None);
+    shot(&mut app, &mut strips); // 8 artist - title, short
+    o.music_text = MusicText::Title;
+    app.set_pill_options(o);
+    app.set_media(song("Blinding Lights", "The Weeknd", true));
+    run(&mut app, 0.6, None);
+
+    app.set_volume(0.5, false);
+    app.set_volume(0.72, false);
+    run(&mut app, 0.5, None);
+    shot(&mut app, &mut strips); // 9 volume
+    app.set_volume(0.72, true);
+    run(&mut app, 0.5, None);
+    shot(&mut app, &mut strips); // 10 muted
+    run(&mut app, 2.5, None);
+    app.set_battery(Some(Battery { percent: 84, charging: false }));
+    app.set_battery(Some(Battery { percent: 84, charging: true }));
+    run(&mut app, 0.6, None);
+    shot(&mut app, &mut strips); // 11 charging
+    run(&mut app, 4.8, None);
+    app.set_battery(Some(Battery { percent: 14, charging: false }));
+    run(&mut app, 0.6, None);
+    shot(&mut app, &mut strips); // 12 low battery
+    run(&mut app, 5.5, None);
+    app.set_timer(Some(5 * 60 - 7));
+    run(&mut app, 0.6, None);
+    shot(&mut app, &mut strips); // 13 timer
+    app.flash_done("Готово", 2.4);
+    run(&mut app, 0.6, None);
+    shot(&mut app, &mut strips); // 14 done
+    run(&mut app, 2.5, None);
+    app.flash_event("Созвон с командой в 15:00", 7.0);
+    run(&mut app, 0.6, None);
+    shot(&mut app, &mut strips); // 15 event
+    // pressed pill
+    run(&mut app, 7.5, None);
+    app.set_timer(None);
+    run(&mut app, 0.8, Some(center));
+    app.pointer_down(center.0, center.1);
+    run(&mut app, 0.4, Some(center));
+    shot(&mut app, &mut strips); // 16 pressed
+
+    let (sw, sh) = (strips[0].width(), strips[0].height());
+    let mut img = image::RgbImage::new(sw, sh * strips.len() as u32 + 4 * (strips.len() as u32 - 1));
+    for (i, st) in strips.iter().enumerate() {
+        image::imageops::replace(&mut img, st, 0, (i as u32 * (sh + 4)) as i64);
+    }
+    img.save(format!("{}/pills.png", out)).unwrap();
+    eprintln!("pills: {} states", strips.len());
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "preview_out".into());
     let scale: f32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
     std::fs::create_dir_all(&out).unwrap();
-    let rd = |p: &str| std::fs::read(p).unwrap();
-    let fonts = Fonts::from_data(
-        vec![rd("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"), rd("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")],
-        vec![rd("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf")],
-    )
-    .unwrap();
     let desk = desktop(scale);
+    pills(&desk, scale, &out);
+    let fonts = fonts();
     let screen = (0, 0, desk.0 as i32, desk.1 as i32);
     let mut app = App::new(fonts, scale, screen);
     app.auto_collapse = false;
@@ -141,7 +254,7 @@ fn main() {
     // 2. a track plays, the pointer is on the pill
     app.set_media(MediaState { active: true, title: "Blinding Lights".into(), artist: "The Weeknd".into(), album: "After Hours".into(), source: "Spotify".into(), playing: true, position_ms: 62_000, duration_ms: 200_000 });
     app.set_cover(Some(fake_cover()));
-    app.set_volume(0.37);
+    app.set_volume(0.37, false);
     run(&mut app, 0.7, None);
     save("2_media", &mut app);
     run(&mut app, 0.4, Some(center));

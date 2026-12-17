@@ -7,6 +7,7 @@ use crate::backdrop;
 use crate::draw::*;
 use crate::lens::{render_lens, LensParams};
 use crate::media::{Cmd, Cover, MediaState};
+use crate::pill::{self, Battery, Clock, Pill};
 use crate::spring::{lerp, smoothstep, Spring};
 use crate::text::Fonts;
 use crate::theme;
@@ -16,9 +17,8 @@ use tiny_skia::*;
 pub const PANEL_W: f32 = 660.0;
 pub const PANEL_H: f32 = 520.0;
 pub const PANEL_R: f32 = 36.0;
-pub const PILL_W: f32 = 126.0;
-pub const PILL_MEDIA_W: f32 = 250.0;
-pub const PILL_H: f32 = 34.0;
+pub const PILL_W: f32 = pill::REST_W;
+pub const PILL_H: f32 = pill::H;
 pub const TOP: f32 = 10.0;
 pub const MARGIN: f32 = 40.0;
 
@@ -147,7 +147,11 @@ pub struct App {
     tint: [f32; 4],
     tint_to: [f32; 4],
     volume: f32,
-    eq: f32,
+    muted: bool,
+    volume_known: bool,
+    pill: Pill,
+    pill_hover: bool,
+    pill_pressed: bool,
 
     glass: Option<Glass>,
     cache: Option<(u64, Pixmap)>,
@@ -436,7 +440,11 @@ impl App {
             tint: NO_TINT,
             tint_to: NO_TINT,
             volume: 0.5,
-            eq: 0.0,
+            muted: false,
+            volume_known: false,
+            pill: Pill::new(),
+            pill_hover: false,
+            pill_pressed: false,
             glass: None,
             cache: None,
             panel: None,
@@ -472,6 +480,7 @@ impl App {
         self.pos_base = m.position_ms as f32;
         self.pos_clock = self.clock;
         self.media = m;
+        self.pill.set_music(&mut self.fonts, self.media.active, &self.media.title, &self.media.artist);
         self.dirty = true;
     }
 
@@ -508,15 +517,63 @@ impl App {
         self.dirty = true;
     }
 
-    pub fn set_volume(&mut self, v: f32) {
+    /// The system volume (and whether it is muted). A change made elsewhere (keys, another program) shows the volume bar in the pill.
+    pub fn set_volume(&mut self, v: f32, muted: bool) {
         if self.down == Some(Hit::Vol) {
             return;
         }
         let v = v.clamp(0.0, 1.0);
-        if (v - self.volume).abs() > 0.004 {
+        if (v - self.volume).abs() > 0.004 || muted != self.muted {
+            let flash = self.volume_known && matches!(self.phase, Phase::Collapsed | Phase::Wait);
             self.volume = v;
+            self.muted = muted;
+            self.pill.show_volume(v, muted, flash);
             self.dirty = true;
         }
+        self.volume_known = true;
+    }
+
+    /// Local time (the platform calls it about once a second).
+    pub fn set_clock(&mut self, c: Clock) {
+        if self.pill.set_clock(c) {
+            self.dirty = true;
+        }
+    }
+
+    /// The battery, `None` on a PC without one.
+    pub fn set_battery(&mut self, b: Option<Battery>) {
+        if self.pill.set_battery(b) {
+            self.dirty = true;
+        }
+        // a plug-in sign is a reason to wake up
+        self.dirty = true;
+    }
+
+    /// Seconds left on a timer (`None` = no timer): the pill shows it.
+    pub fn set_timer(&mut self, secs: Option<u32>) {
+        self.pill.set_timer(secs);
+        self.dirty = true;
+    }
+
+    /// The pill shows a green check and `text` for `secs` seconds.
+    pub fn flash_done(&mut self, text: &str, secs: f32) {
+        self.pill.flash_done(text, secs);
+        self.dirty = true;
+    }
+
+    /// The pill shows a bell and `text` for `secs` seconds.
+    pub fn flash_event(&mut self, text: &str, secs: f32) {
+        self.pill.flash_event(text, secs);
+        self.dirty = true;
+    }
+
+    pub fn pill_options(&self) -> pill::Options {
+        self.pill.opts
+    }
+
+    pub fn set_pill_options(&mut self, o: pill::Options) {
+        self.pill.set_options(&mut self.fonts, o);
+        self.dirty = true;
     }
 
     pub fn take_stats(&mut self) -> RenderStats {
@@ -651,6 +708,7 @@ impl App {
         }
         self.volume = (self.volume + 0.02 * notches).clamp(0.0, 1.0);
         self.cmds.push(Cmd::Volume(self.volume));
+        self.pill.show_volume(self.volume, self.muted, matches!(self.phase, Phase::Collapsed | Phase::Wait));
         self.dirty = true;
     }
 
@@ -682,12 +740,6 @@ impl App {
     fn anchor(&self) -> (f32, f32) {
         let (sx, sy, sw, _) = self.screen;
         (sx as f32 + sw as f32 / 2.0, sy as f32 + TOP * self.scale)
-    }
-
-    fn pill_target(&self) -> (f32, f32) {
-        let hv = self.hv[0];
-        let w = if self.media.active { PILL_MEDIA_W } else { PILL_W };
-        (w + 10.0 * hv, PILL_H + 4.0 * hv)
     }
 
     fn position_ms(&self) -> f32 {
@@ -909,20 +961,40 @@ impl App {
             }
         }
 
-        // equalizer level
-        let eq_to = if self.media.playing { 1.0 } else { 0.0 };
-        if (self.eq - eq_to).abs() > 0.01 {
-            self.eq += (eq_to - self.eq) * (1.0 - (-dt * 8.0).exp());
+        // the pill: what it shows and how it moves
+        let pill_visible = matches!(self.phase, Phase::Collapsed | Phase::Wait);
+        let pill_hover = self.phase == Phase::Collapsed && hit == Hit::Pill;
+        self.pill.set_playing(self.media.playing);
+        if self.pill.update(dt, pill_visible, pill_hover) {
             busy = true;
         }
 
         match self.phase {
             Phase::Collapsed => {
-                let (tw, th) = self.pill_target();
-                self.w.set_target(tw);
-                self.h.set_target(th);
-                if self.media.active && self.media.playing {
-                    changed = true; // equalizer
+                let pressed = pill_hover && self.down == Some(Hit::Pill);
+                let (tw, th) = self.pill.size(pill_hover, pressed);
+                if (tw - self.w.target).abs() > 0.01 || (th - self.h.target).abs() > 0.01 {
+                    // the feel of the spring depends on what made the pill change its size
+                    let (resp, zeta) = if pressed != self.pill_pressed {
+                        (0.20, 0.85)
+                    } else if pill_hover != self.pill_hover {
+                        if pill_hover {
+                            (0.30, 0.80)
+                        } else {
+                            (0.34, 0.86)
+                        }
+                    } else {
+                        (0.42, 0.84)
+                    };
+                    self.w.tune(resp, zeta);
+                    self.h.tune(resp, zeta);
+                    self.w.set_target(tw);
+                    self.h.set_target(th);
+                }
+                self.pill_hover = pill_hover;
+                self.pill_pressed = pressed;
+                if self.pill.animating() {
+                    changed = true; // the equalizer moves
                 }
             }
             Phase::Wait => {
@@ -966,7 +1038,7 @@ impl App {
                 busy = true;
                 if !self.shrunk && self.t_phase >= 0.12 {
                     self.shrunk = true;
-                    let (tw, th) = self.pill_target();
+                    let (tw, th) = self.pill.size(false, false);
                     self.w.tune(0.42, 0.9);
                     self.h.tune(0.42, 0.9);
                     self.w.set_target(tw);
@@ -1005,7 +1077,8 @@ impl App {
         }
         match self.phase {
             Phase::Open => Some(if self.media.playing { 200 } else { 300 }),
-            Phase::Collapsed if self.media.active && self.media.playing => Some(90),
+            Phase::Collapsed if self.pill.animating() => Some(33),
+            Phase::Collapsed if self.pill.pending() => Some(60),
             Phase::Collapsed => None,
             _ => Some(16),
         }
@@ -1177,7 +1250,7 @@ impl App {
         };
         draw_body(&mut out, panel, left, top, po, [13, 13, 18], ix, iy, wpx, hpx, r);
         if pa > 0.01 {
-            self.draw_pill(&mut out, ix, iy, wpx, hpx, pa);
+            self.draw_pill(&mut out, ix, iy, wpx, hpx, r, pa);
         }
         out
     }
@@ -1216,39 +1289,10 @@ impl App {
         }
     }
 
-    fn draw_pill(&mut self, pm: &mut Pixmap, ix: f32, iy: f32, w: f32, h: f32, a: f32) {
-        if !self.media.active {
-            return;
-        }
-        let s = self.scale;
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pill(&mut self, pm: &mut Pixmap, ix: f32, iy: f32, w: f32, h: f32, r: f32, a: f32) {
         let acc = [self.accent[0] as u8, self.accent[1] as u8, self.accent[2] as u8];
-        let (r, cy) = (11.0 * s, iy + h / 2.0);
-        let ccx = ix + 8.0 * s + r;
-        if let Some(c) = PathBuilder::from_circle(ccx, cy, r) {
-            match &self.cover_small {
-                Some(p) => {
-                    let sh = Pattern::new(p.as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, a, Transform::from_translate(ccx - r, cy - r));
-                    fill_shader(pm, &c, sh, None);
-                }
-                None => fill(pm, &c, [acc[0], acc[1], acc[2], (200.0 * a) as u8], None),
-            }
-        }
-        // equalizer
-        let bw = 3.0 * s;
-        let gap = 2.4 * s;
-        let right = ix + w - 13.0 * s;
-        let maxh = 15.0 * s;
-        for i in 0..4 {
-            let ph = [0.0, 1.7, 3.1, 4.6][i];
-            let sp = [7.0, 9.3, 8.1, 10.4][i];
-            let wave = 0.5 + 0.5 * (self.clock * sp + ph).sin();
-            let lvl = lerp(0.22, 0.30 + 0.70 * wave, self.eq);
-            let bh = (maxh * lvl).max(2.5 * s);
-            let x = right - (4 - i) as f32 * bw - (3 - i) as f32 * gap;
-            if let Some(p) = rrect(x, cy - bh / 2.0, bw, bh, bw / 2.0) {
-                fill(pm, &p, [acc[0], acc[1], acc[2], (235.0 * a) as u8], None);
-            }
-        }
+        self.pill.draw(pm, &mut self.fonts, self.scale, ix, iy, w, h, r, a, acc, self.cover_small.as_ref());
     }
 
     fn draw_panel(&mut self, pm: &mut Pixmap, ox: f32, oy: f32) {

@@ -6,7 +6,8 @@ use dynamic_island::media::{Cover, MediaState};
 pub enum MediaMsg {
     State(MediaState),
     Cover(Option<Cover>),
-    Volume(f32),
+    /// volume 0..1 and whether the sound is muted
+    Volume(f32, bool),
 }
 
 /// A tiny log file (%LOCALAPPDATA%\\DynamicIslandRs\\log.txt): the program has no console, so this is how errors can be seen.

@@ -3,6 +3,7 @@
 
 use super::{log, winrt, MediaMsg};
 use dynamic_island::media::Cmd;
+use dynamic_island::pill::{Battery, Clock};
 use dynamic_island::text::Fonts;
 use dynamic_island::ui::{App, Frame};
 use std::cell::RefCell;
@@ -13,7 +14,9 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::*;
+use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -25,6 +28,8 @@ const WM_MEDIA: u32 = WM_APP + 1;
 const WM_FRAME: u32 = WM_APP + 3;
 const WM_TRAY: u32 = WM_APP + 2;
 const TIMER_ID: usize = 1;
+/// once a second: the clock and the battery
+const TIMER_SLOW: usize = 2;
 /// timer_ms value that means: frames are paced by the screen refresh (the pacer thread), not by a timer
 const PACED: u32 = 1;
 static PACE_ON: AtomicBool = AtomicBool::new(false);
@@ -293,12 +298,28 @@ unsafe fn frame(st: &mut State) {
     after(st);
 }
 
+/// The clock and the battery: asked about once a second (cheap), the interface wakes up only when something changed.
+unsafe fn poll_system(st: &mut State) {
+    let mut t: SYSTEMTIME = std::mem::zeroed();
+    GetLocalTime(&mut t);
+    st.app.set_clock(Clock { hour: t.wHour as u8, minute: t.wMinute as u8, weekday: t.wDayOfWeek as u8, day: t.wDay as u8, month: t.wMonth as u8 });
+    let mut p: SYSTEM_POWER_STATUS = std::mem::zeroed();
+    if GetSystemPowerStatus(&mut p) != 0 {
+        // BatteryFlag bit 128 = there is no battery; BatteryLifePercent 255 = unknown
+        if p.BatteryFlag & 128 == 0 && p.BatteryLifePercent <= 100 {
+            st.app.set_battery(Some(Battery { percent: p.BatteryLifePercent, charging: p.ACLineStatus == 1 }));
+        } else {
+            st.app.set_battery(None);
+        }
+    }
+}
+
 unsafe fn drain_media(st: &mut State) {
     while let Ok(m) = st.rx.try_recv() {
         match m {
             MediaMsg::State(s) => st.app.set_media(s),
             MediaMsg::Cover(c) => st.app.set_cover(c),
-            MediaMsg::Volume(v) => st.app.set_volume(v),
+            MediaMsg::Volume(v, m) => st.app.set_volume(v, m),
         }
     }
 }
@@ -415,6 +436,9 @@ unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) 
         WM_TIMER => {
             if wp == TIMER_ID {
                 frame(st);
+            } else if wp == TIMER_SLOW {
+                poll_system(st);
+                after(st);
             }
             Some(0)
         }
@@ -675,9 +699,11 @@ pub fn run() {
         ST.with(|c| {
             if let Some(st) = c.borrow_mut().as_mut() {
                 drain_media(st);
+                poll_system(st);
                 frame(st);
             }
         });
+        SetTimer(hwnd, TIMER_SLOW, 1000, None);
 
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {

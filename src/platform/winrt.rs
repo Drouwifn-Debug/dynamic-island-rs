@@ -64,12 +64,14 @@ mod imp {
         let manager = Manager::RequestAsync()?.get()?;
         let mut endpoint = unsafe { open_volume() }.ok();
         let mut last_vol = -1.0f32;
+        let mut last_mute = false;
         let mut last_track = String::new();
         let mut last_state = MediaState::default();
         let mut round = 0u32;
-        let mut wait = 300u64;
         loop {
-            match rx.recv_timeout(Duration::from_millis(wait)) {
+            // the volume is looked at every 150 ms (the pill shows a change at once), the player less often
+            let mut force = false;
+            match rx.recv_timeout(Duration::from_millis(150)) {
                 Ok(cmd) => {
                     let mut cmds = vec![cmd];
                     while let Ok(c) = rx.try_recv() {
@@ -80,29 +82,34 @@ mod imp {
                     }
                     // let the player react before looking at it again
                     std::thread::sleep(Duration::from_millis(140));
+                    force = true;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             }
             round = round.wrapping_add(1);
-            if round % 24 == 0 {
+            if round % 48 == 0 {
                 // the default sound device may have changed
                 endpoint = unsafe { open_volume() }.ok();
             }
             if let Some(v) = &endpoint {
                 if let Ok(x) = unsafe { v.GetMasterVolumeLevelScalar() } {
-                    if (x - last_vol).abs() > 0.004 {
+                    let muted = unsafe { v.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
+                    if (x - last_vol).abs() > 0.004 || muted != last_mute {
                         last_vol = x;
-                        link.send(MediaMsg::Volume(x));
+                        last_mute = muted;
+                        link.send(MediaMsg::Volume(x, muted));
                     }
                 }
             }
-            let state = read_state(&manager, &mut last_track, &link).unwrap_or_default();
-            if state != last_state {
-                last_state = state.clone();
-                link.send(MediaMsg::State(state));
+            let every = if last_state.active && last_state.playing { 3 } else { 6 };
+            if force || round % every == 0 {
+                let state = read_state(&manager, &mut last_track, &link).unwrap_or_default();
+                if state != last_state {
+                    last_state = state.clone();
+                    link.send(MediaMsg::State(state));
+                }
             }
-            wait = if last_state.active && last_state.playing { 500 } else { 900 };
         }
     }
 
