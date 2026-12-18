@@ -17,6 +17,8 @@ pub const REST_W: f32 = 116.0;
 const DAYS: [&str; 7] = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
 const MONTHS: [&str; 12] = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
 
+/// the accent of the old island (the user setting, default F2F2F2): equalizer bars, progress. It does not follow the cover.
+pub const ACCENT: [u8; 3] = [0xF2, 0xF2, 0xF2];
 const GREEN: [u8; 3] = [0x30, 0xD1, 0x58];
 const RED: [u8; 3] = [0xFF, 0x45, 0x3A];
 const ORANGE: [u8; 3] = [0xFF, 0x9F, 0x0A];
@@ -403,28 +405,27 @@ impl Pill {
         3.5 + 10.5 * tri
     }
 
-    /// Draws the pill content on top of the dark body. `(ix, iy, w, h, r)` = the island in pixels, `a` = opacity,
-    /// `s` = pixels per DIP. The content is drawn on a small layer that is cut to the shape of the island, so
-    /// it never sticks out while the pill is still growing.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw(&self, pm: &mut Pixmap, fonts: &mut Fonts, s: f32, ix: f32, iy: f32, w: f32, h: f32, r: f32, a: f32, accent: [u8; 3], cover: Option<&Pixmap>) {
-        if a <= 0.01 {
-            return;
+    /// The pill content on its own transparent layer. Like in the old XAML it sits in the top 34 DIP of the island, centred
+    /// sideways. Returns the layer and where its top left corner goes in the frame, `None` when there is nothing to see.
+    /// Opacity of the whole layer is up to the caller; the fade and the growth of a new content are drawn here.
+    pub fn layer(&self, fonts: &mut Fonts, s: f32, ix: f32, iy: f32, w: f32, cover: Option<&Pixmap>) -> Option<(Pixmap, i32, i32)> {
+        let ca = self.swap;
+        if ca <= 0.003 {
+            return None;
         }
-        let (ox, oy) = (ix.floor() as i32 - 2, iy.floor() as i32 - 2);
-        let (lw, lh) = ((w.ceil() as u32 + 6).min(3000), h.ceil() as u32 + 6);
-        let mut layer = match Pixmap::new(lw, lh) {
-            Some(p) => p,
-            None => return,
-        };
-        let (cx, cy) = (ix - ox as f32 + w / 2.0, iy - oy as f32 + h / 2.0);
+        let lw = (w.min(380.0 * s).ceil() as u32 + 8).max(8);
+        let lh = (40.0 * s).ceil() as u32 + 4;
+        let mut layer = Pixmap::new(lw, lh)?;
+        let (cxf, cyf) = (ix + w / 2.0, iy + 17.0 * s);
+        let (ox, oy) = ((cxf - lw as f32 / 2.0).floor() as i32, (cyf - lh as f32 / 2.0).floor() as i32);
         let z = lerp(0.88, 1.0, ease_out(self.swap));
-        let ca = a * self.swap;
-        if ca > 0.003 {
-            self.content(&mut layer, fonts, cx, cy, s, z, ca, accent, cover);
-        }
-        clip_round(&mut layer, cx, cy, w, h, r);
-        pm.draw_pixmap(ox, oy, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        self.content(&mut layer, fonts, cxf - ox as f32, cyf - oy as f32, s, z, ca, ACCENT, cover);
+        Some((layer, ox, oy))
+    }
+
+    /// The content comes back (the panel has closed): it fades and grows in again.
+    pub fn reveal(&mut self) {
+        self.swap = 0.0;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -630,37 +631,4 @@ fn ease_out(t: f32) -> f32 {
 /// "m:ss" (no hours: a timer longer than an hour just shows many minutes, like the PowerShell version).
 fn fmt_time(sec: u32) -> String {
     format!("{}:{:02}", sec / 60, sec % 60)
-}
-
-/// Multiplies the layer by the coverage of the island shape (a rounded rectangle around `(cx, cy)`).
-fn clip_round(layer: &mut Pixmap, cx: f32, cy: f32, w: f32, h: f32, r: f32) {
-    let (lw, lh) = (layer.width() as usize, layer.height() as usize);
-    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
-    let (hx, hy) = (w * 0.5 - r, h * 0.5 - r);
-    let data = layer.data_mut();
-    for y in 0..lh {
-        let py = y as f32 + 0.5 - cy;
-        let qy = py.abs() - hy;
-        for x in 0..lw {
-            let px = x as f32 + 0.5 - cx;
-            let qx = px.abs() - hx;
-            // well inside: nothing to cut
-            if qx < 0.0 && qy < r - 1.5 {
-                continue;
-            }
-            let sdf = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
-            let cov = (0.5 - sdf).clamp(0.0, 1.0);
-            if cov >= 1.0 {
-                continue;
-            }
-            let o = (y * lw + x) * 4;
-            if cov <= 0.0 {
-                data[o..o + 4].fill(0);
-            } else {
-                for c in &mut data[o..o + 4] {
-                    *c = (*c as f32 * cov) as u8;
-                }
-            }
-        }
-    }
 }

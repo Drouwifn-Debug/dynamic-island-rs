@@ -34,7 +34,7 @@ impl Spring {
     }
 
     pub fn step(&mut self, dt: f32) {
-        let mut left = dt.clamp(0.0, 0.1);
+        let mut left = dt.clamp(0.0, 0.05);
         while left > 0.0 {
             let h = left.min(1.0 / 240.0);
             let a = self.k * (self.target - self.x) - self.c * self.v;
@@ -45,7 +45,7 @@ impl Spring {
     }
 
     pub fn settled(&self) -> bool {
-        (self.x - self.target).abs() < 0.03 && self.v.abs() < 0.3
+        (self.x - self.target).abs() < 0.15 && self.v.abs() < 1.2
     }
 
     pub fn finish(&mut self) {

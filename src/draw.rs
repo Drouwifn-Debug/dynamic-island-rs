@@ -182,8 +182,8 @@ pub fn blur_alpha(pm: &mut Pixmap, radius: usize) {
     let mut a: Vec<u8> = pm.data().chunks_exact(4).map(|p| p[3]).collect();
     let mut tmp = vec![0u8; a.len()];
     for _ in 0..3 {
-        box_pass(&a, &mut tmp, w, h, radius, true);
-        box_pass(&tmp, &mut a, w, h, radius, false);
+        box_h(&a, &mut tmp, w, h, radius);
+        box_v(&tmp, &mut a, w, h, radius);
     }
     for (d, v) in pm.data_mut().chunks_exact_mut(4).zip(a.iter()) {
         d[0] = 0;
@@ -193,30 +193,49 @@ pub fn blur_alpha(pm: &mut Pixmap, radius: usize) {
     }
 }
 
-fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horiz: bool) {
-    let (len, lines) = if horiz { (w, h) } else { (h, w) };
-    let stride = if horiz { 1 } else { w };
-    let line_step = if horiz { w } else { 1 };
+/// 1 / (2r + 1) as a 16 bit fraction
+fn recip(r: usize) -> u32 {
     let div = (2 * r + 1) as u32;
-    for l in 0..lines {
-        let base = l * line_step;
-        let at = |i: isize| -> u32 {
-            let j = i.clamp(0, len as isize - 1) as usize;
-            // outside the picture is transparent
-            if i < 0 || i >= len as isize {
-                0
-            } else {
-                src[base + j * stride] as u32
-            }
-        };
-        let mut sum: u32 = 0;
-        for i in -(r as isize)..=(r as isize) {
-            sum += at(i);
+    (65536 + div / 2) / div
+}
+
+/// Box blur along the rows; outside of the picture counts as transparent.
+fn box_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let k = recip(r);
+    let mut pad = vec![0u8; w + 2 * r + 1];
+    for y in 0..h {
+        pad[r..r + w].copy_from_slice(&src[y * w..(y + 1) * w]);
+        let mut sum: u32 = pad[..2 * r + 1].iter().map(|v| *v as u32).sum();
+        let out = &mut dst[y * w..(y + 1) * w];
+        for (x, o) in out.iter_mut().enumerate() {
+            *o = ((sum * k + 32768) >> 16).min(255) as u8;
+            sum = sum + pad[x + 2 * r + 1] as u32 - pad[x] as u32;
         }
-        for i in 0..len {
-            dst[base + i * stride] = (sum / div) as u8;
-            sum += at(i as isize + r as isize + 1);
-            sum -= at(i as isize - r as isize);
+    }
+}
+
+/// Box blur along the columns, a whole row at a time.
+fn box_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let k = recip(r);
+    let mut sums = vec![0u32; w];
+    for y in 0..=r.min(h - 1) {
+        for (s, v) in sums.iter_mut().zip(&src[y * w..(y + 1) * w]) {
+            *s += *v as u32;
+        }
+    }
+    for y in 0..h {
+        for (o, s) in dst[y * w..(y + 1) * w].iter_mut().zip(sums.iter()) {
+            *o = ((*s * k + 32768) >> 16).min(255) as u8;
+        }
+        if y + r + 1 < h {
+            for (s, v) in sums.iter_mut().zip(&src[(y + r + 1) * w..(y + r + 2) * w]) {
+                *s += *v as u32;
+            }
+        }
+        if y >= r {
+            for (s, v) in sums.iter_mut().zip(&src[(y - r) * w..(y - r + 1) * w]) {
+                *s -= *v as u32;
+            }
         }
     }
 }
@@ -307,6 +326,80 @@ pub fn shine(out: &mut Pixmap, stops: &[(f32, f32)]) {
             px[0] = (px[0] as u32 + (((255 - px[0] as u32) * ia) >> 8)) as u8;
             px[1] = (px[1] as u32 + (((255 - px[1] as u32) * ia) >> 8)) as u8;
             px[2] = (px[2] as u32 + (((255 - px[2] as u32) * ia) >> 8)) as u8;
+        }
+    }
+}
+
+/// A speaker on a 24 x 24 view box, drawn with its top left corner at (ux, uy) and scaled by `f` (pixels per view box unit).
+/// `muted` replaces the sound waves by a cross in `cross` colour.
+#[allow(clippy::too_many_arguments)]
+pub fn icon_speaker24(pm: &mut Pixmap, ux: f32, uy: f32, f: f32, muted: bool, body: [u8; 4], waves: [u8; 4], cross: [u8; 4]) {
+    let p = |vx: f32, vy: f32| (ux + vx * f, uy + vy * f);
+    let mut pb = PathBuilder::new();
+    for (i, (vx, vy)) in [(11.0, 5.0), (6.5, 9.0), (3.0, 9.0), (3.0, 15.0), (6.5, 15.0), (11.0, 19.0)].iter().enumerate() {
+        let q = p(*vx, *vy);
+        if i == 0 {
+            pb.move_to(q.0, q.1);
+        } else {
+            pb.line_to(q.0, q.1);
+        }
+    }
+    pb.close();
+    if let Some(path) = pb.finish() {
+        fill(pm, &path, body, None);
+    }
+    let mut pb = PathBuilder::new();
+    if muted {
+        let (a, b, c, d) = (p(15.0, 9.5), p(20.0, 14.5), p(20.0, 9.5), p(15.0, 14.5));
+        pb.move_to(a.0, a.1);
+        pb.line_to(b.0, b.1);
+        pb.move_to(c.0, c.1);
+        pb.line_to(d.0, d.1);
+    } else {
+        let (a, ca, b) = (p(15.5, 8.5), p(18.36, 12.0), p(15.5, 15.5));
+        pb.move_to(a.0, a.1);
+        pb.quad_to(ca.0, ca.1, b.0, b.1);
+        let (a, ca, b) = (p(18.5, 5.5), p(24.05, 12.0), p(18.5, 18.5));
+        pb.move_to(a.0, a.1);
+        pb.quad_to(ca.0, ca.1, b.0, b.1);
+    }
+    if let Some(path) = pb.finish() {
+        stroke(pm, &path, if muted { cross } else { waves }, 2.0 * f, true, None);
+    }
+}
+
+/// Two triangles side by side, as in the old transport buttons (a 24 x 24 view box; `dir` -1 = previous, +1 = next).
+/// `cx, cy` = the middle of the icon, `k` = pixels per view box unit (already includes the stretch of the old path).
+pub fn icon_skip24(pm: &mut Pixmap, cx: f32, cy: f32, k: f32, dir: f32, stroke_w: f32, c: [u8; 4]) {
+    // prev: x 2.8..20.4 (middle 11.6); next: x 3.6..21.2 (middle 12.4); y 5.8..18.2 (middle 12)
+    let (mid, tris): (f32, [[(f32, f32); 3]; 2]) = if dir < 0.0 {
+        (11.6, [[(20.4, 5.8), (11.6, 12.0), (20.4, 18.2)], [(11.6, 5.8), (2.8, 12.0), (11.6, 18.2)]])
+    } else {
+        (12.4, [[(3.6, 5.8), (12.4, 12.0), (3.6, 18.2)], [(12.4, 5.8), (21.2, 12.0), (12.4, 18.2)]])
+    };
+    for t in tris {
+        let pts: Vec<(f32, f32)> = t.iter().map(|(x, y)| (cx + (x - mid) * k, cy + (y - 12.0) * k)).collect();
+        if let Some(p) = poly(&pts) {
+            fill(pm, &p, c, None);
+            stroke(pm, &p, c, stroke_w, true, None);
+        }
+    }
+}
+
+/// A rounded triangle "play" on a 24 x 24 view box (`k` pixels per unit, `cx, cy` = the middle of the box).
+pub fn icon_play24(pm: &mut Pixmap, cx: f32, cy: f32, k: f32, stroke_w: f32, c: [u8; 4]) {
+    let pts: Vec<(f32, f32)> = [(6.6, 4.6), (19.6, 12.0), (6.6, 19.4)].iter().map(|(x, y)| (cx + (x - 12.0) * k, cy + (y - 12.0) * k)).collect();
+    if let Some(p) = poly(&pts) {
+        fill(pm, &p, c, None);
+        stroke(pm, &p, c, stroke_w, true, None);
+    }
+}
+
+/// Two bars "pause" on a 24 x 24 view box.
+pub fn icon_pause24(pm: &mut Pixmap, cx: f32, cy: f32, k: f32, c: [u8; 4]) {
+    for x in [4.4f32, 14.2] {
+        if let Some(p) = rrect(cx + (x - 12.0) * k, cy + (3.4 - 12.0) * k, 5.4 * k, 17.2 * k, 2.0 * k) {
+            fill(pm, &p, c, None);
         }
     }
 }

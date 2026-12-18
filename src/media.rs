@@ -30,6 +30,8 @@ pub enum Cmd {
     SeekMs(u64),
     /// 0..1
     Volume(f32),
+    /// mute / unmute the sound
+    ToggleMute,
 }
 
 /// Decodes png / jpeg / bmp bytes into a square cover of at most 256 px.

@@ -216,14 +216,14 @@ fn end_anim(st: &mut State) {
             let n = stt.frames.max(1) as f32;
             let fr = st.anim_frames as f32;
             log(&format!(
-                "animation: {} frames in {:.0} ms = {:.0} fps | draw {:.1} ms (body {:.1}, rim {:.1}, swap {:.1}) worst {:.0} | present {:.1} ms | panel {}x {:.1} ms | scale {:.2}",
+                "animation: {} frames in {:.0} ms = {:.0} fps | draw {:.1} ms (body {:.1}, rim {:.1}, shadow {:.1}) worst {:.0} | present {:.1} ms | panel {}x {:.1} ms | scale {:.2}",
                 st.anim_frames,
                 secs * 1000.0,
                 fr / secs,
                 (stt.build_ms + stt.rim_ms) / n,
                 stt.build_ms / n,
                 stt.rim_ms / n,
-                stt.swap_ms / n,
+                stt.shadow_ms / n,
                 stt.max_ms,
                 st.anim_present_ms / fr,
                 stt.panel_builds,

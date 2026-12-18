@@ -122,6 +122,15 @@ mod imp {
             }
             return;
         }
+        if let Cmd::ToggleMute = cmd {
+            if let Some(e) = endpoint {
+                unsafe {
+                    let now = e.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    let _ = e.SetMute(!now, std::ptr::null());
+                }
+            }
+            return;
+        }
         let session: Session = match manager.GetCurrentSession() {
             Ok(s) => s,
             Err(_) => return,
@@ -140,7 +149,7 @@ mod imp {
                 let start = session.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
                 let _ = session.TryChangePlaybackPositionAsync(start + ms as i64 * 10_000).and_then(|o| o.get());
             }
-            Cmd::Volume(_) => {}
+            Cmd::Volume(_) | Cmd::ToggleMute => {}
         }
     }
 

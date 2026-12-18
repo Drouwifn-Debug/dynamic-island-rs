@@ -292,7 +292,7 @@ fn main() {
         let d = t.elapsed();
         total += d;
         worst = worst.max(d);
-        if [6, 12, 20, 30].contains(&step) {
+        if [3, 6, 10, 16, 24, 36].contains(&step) {
             k += 1;
             save(&format!("4_open_{}", k), &mut app);
         }
@@ -300,7 +300,7 @@ fn main() {
     eprintln!("opening animation: avg {:?}, worst {:?} per frame", total / 48, worst);
     let st = app.take_stats();
     let n = st.frames.max(1) as f32;
-    eprintln!("  per frame: build {:.2} ms, rim {:.2} ms, swap {:.2} ms (max {:.1})", st.build_ms / n, st.rim_ms / n, st.swap_ms / n, st.max_ms);
+    eprintln!("  per frame: build {:.2} ms, rim {:.2} ms, shadow {:.2} ms (max {:.1})", st.build_ms / n, st.rim_ms / n, st.shadow_ms / n, st.max_ms);
     eprintln!("  panel redrawn {} times, {:.1} ms each", st.panel_builds, st.panel_ms / st.panel_builds.max(1) as f32);
     run(&mut app, 0.6, Some((center.0 + (10.0 * scale) as i32, (200.0 * scale) as i32)));
     let t0 = std::time::Instant::now();
@@ -312,7 +312,7 @@ fn main() {
 
     // 4. pointer on the play button
     let (cx, top) = (desk.0 as f32 / 2.0, 10.0 * scale);
-    let p = (cx - 330.0 * scale + 168.0 * scale, top + 402.0 * scale);
+    let p = (cx - 330.0 * scale + 169.0 * scale, top + 402.0 * scale);
     run(&mut app, 0.3, Some((p.0 as i32, p.1 as i32)));
     save("6_open_hover_play", &mut app);
     // pointer on the progress bar
@@ -335,7 +335,7 @@ fn main() {
     let mut k = 0;
     for step in 0..60 {
         app.tick(1.0 / 60.0, Some((c.0 as i32, c.1 as i32)));
-        if [5, 12, 20, 28].contains(&step) {
+        if [4, 8, 14, 22, 30].contains(&step) {
             k += 1;
             save(&format!("9_close_{}", k), &mut app);
         }
