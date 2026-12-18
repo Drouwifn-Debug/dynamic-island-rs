@@ -1,5 +1,6 @@
 //! The Windows layer: window, screen grab, tray, media session, volume.
 
+use dynamic_island::lyrics::LyrResult;
 use dynamic_island::media::{Cover, MediaState};
 
 /// What the media thread tells the interface.
@@ -8,6 +9,8 @@ pub enum MediaMsg {
     Cover(Option<Cover>),
     /// volume 0..1 and whether the sound is muted
     Volume(f32, bool),
+    /// the answer of the lyrics thread
+    Lyrics(LyrResult),
 }
 
 /// A tiny log file (%LOCALAPPDATA%\\DynamicIslandRs\\log.txt): the program has no console, so this is how errors can be seen.
@@ -28,6 +31,29 @@ pub fn log(text: &str) {
     }
 }
 
+/// Small settings of the user: one `name=value` per line in %LOCALAPPDATA%\\DynamicIslandRs\\settings.txt.
+fn settings_path() -> Option<std::path::PathBuf> {
+    std::env::var("LOCALAPPDATA").ok().map(|d| std::path::PathBuf::from(d).join("DynamicIslandRs").join("settings.txt"))
+}
+
+pub fn load_setting(name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(settings_path()?).ok()?;
+    text.lines().find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix('=')).map(|v| v.trim().to_string()))
+}
+
+pub fn save_setting(name: &str, value: &str) {
+    let Some(path) = settings_path() else { return };
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut out: Vec<String> = old.lines().filter(|l| !l.starts_with(&format!("{}=", name)) && !l.trim().is_empty()).map(|l| l.to_string()).collect();
+    out.push(format!("{}={}", name, value));
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, out.join("\n") + "\n");
+}
+
+#[cfg(any(windows, fakewin))]
+mod net;
 #[cfg(any(windows, fakewin))]
 mod win;
 #[cfg(any(windows, fakewin))]

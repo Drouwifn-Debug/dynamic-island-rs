@@ -11,6 +11,8 @@ use crate::backdrop;
 use crate::compose::{self, GlassRef, LayerRef, Material, Shape, Sweep};
 use crate::draw::*;
 use crate::lens::{render_lens, LensParams};
+use crate::lyrics::{LyrRequest, LyrResult};
+use crate::lyrview::LyrView;
 use crate::media::{Cmd, Cover, MediaState};
 use crate::pill::{self, Battery, Clock, Pill};
 use crate::spring::Spring;
@@ -62,6 +64,15 @@ const PROG_R: Rect4 = (PL_X, PROG_TOP, PL_W, 28.0);
 const VOL_R: Rect4 = (58.0, VOL_TOP, 206.0, 28.0);
 const MUTE_R: Rect4 = (26.0, VOL_TOP + 3.0, 26.0, 22.0);
 const CARD_R: Rect4 = (330.0, 62.0, 304.0, 436.0);
+/// The region of the player that is drawn as its own layer (DIP): x, y, width, height. Wide enough for the shadow of the cover.
+const PL_BOX: Rect4 = (20.0, 62.0, 300.0, 436.0);
+/// The middle of the player: it grows and moves around this point
+const PL_MID: (f32, f32) = (PL_CX, 280.0);
+/// With the lyrics off the player glides to the middle of the panel and grows a little
+const LYR_SHIFT: f32 = 161.0;
+const LYR_GROW: f32 = 1.1;
+/// The strip of the panel with the tabs, the close button and the "Текст" button
+const CHROME_H: f32 = 110.0;
 
 fn inside(r: Rect4, x: f32, y: f32) -> bool {
     x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
@@ -415,6 +426,21 @@ pub struct App {
     title_pop: Tween,
     cover_pop: Tween,
 
+    // the lyrics: the card, and where the player is (shift in DIP, size factor), how the card is (shift, opacity), the look of the button
+    lyr: LyrView,
+    lyr_on: bool,
+    lyr_save: Option<bool>,
+    lyr_req: Option<LyrRequest>,
+    pl_dx: Tween,
+    pl_k: Tween,
+    card_dx: Tween,
+    card_a: Tween,
+    lyr_btn: Tween,
+    card: Option<Pixmap>,
+    card_s: u32,
+    card_rev: u32,
+    player: Option<(u64, Pixmap)>,
+
     // the light of the rim follows the pointer
     light: (f32, f32),
     rim_dir: (f32, f32),
@@ -541,6 +567,19 @@ impl App {
             nudge: [Nudge::default(); 2],
             title_pop: Tween::new(1.0),
             cover_pop: Tween::new(1.0),
+            lyr: LyrView::new(),
+            lyr_on: true,
+            lyr_save: None,
+            lyr_req: None,
+            pl_dx: Tween::new(0.0),
+            pl_k: Tween::new(1.0),
+            card_dx: Tween::new(0.0),
+            card_a: Tween::new(1.0),
+            lyr_btn: Tween::new(1.0),
+            card: None,
+            card_s: 0,
+            card_rev: 0,
+            player: None,
             light: LIGHT_DEFAULT,
             rim_dir: RIM_DEFAULT,
             light_at: 0.0,
@@ -622,6 +661,33 @@ impl App {
     }
 
     /// Local time (the platform calls it about once a second).
+    /// The user's choice at the start: lyrics on or off (no animation).
+    pub fn set_lyrics_on(&mut self, on: bool) {
+        self.lyr_on = on;
+        self.snap_lyr_layout();
+        self.dirty = true;
+    }
+
+    pub fn lyrics_on(&self) -> bool {
+        self.lyr_on
+    }
+
+    /// A question for the internet thread: the text of the song that plays now.
+    pub fn take_lyrics_request(&mut self) -> Option<LyrRequest> {
+        self.lyr_req.take()
+    }
+
+    /// Set when the user pressed "Текст": the new choice has to be saved.
+    pub fn take_lyrics_setting(&mut self) -> Option<bool> {
+        self.lyr_save.take()
+    }
+
+    /// The answer of the internet thread.
+    pub fn set_lyrics(&mut self, r: LyrResult) {
+        self.lyr.receive(&mut self.fonts, r);
+        self.dirty = true;
+    }
+
     pub fn set_clock(&mut self, c: Clock) {
         if self.pill.set_clock(c) {
             self.dirty = true;
@@ -805,14 +871,27 @@ impl App {
                 self.cmds.push(Cmd::ToggleMute);
                 self.muted = !self.muted;
             }
+            Hit::Lyr => self.toggle_lyrics(),
             _ => {}
         }
     }
 
     /// Mouse wheel over the island = volume (one notch = 2 %).
     pub fn wheel(&mut self, notches: f32) {
-        if self.hit() == Hit::None {
+        let h = self.hit();
+        if h == Hit::None {
             return;
+        }
+        // over the text the wheel scrolls the lyrics
+        if h == Hit::Panel && self.lyr_on && self.phase == Phase::Open && self.lyr.has_text() {
+            if let Some(p) = self.pointer {
+                let (x, y) = self.local(p);
+                if inside((CARD_R.0 + 1.0, CARD_R.1 + 1.0, CARD_R.2 - 2.0, CARD_R.3 - 2.0), x, y) {
+                    self.lyr.wheel(notches);
+                    self.dirty = true;
+                    return;
+                }
+            }
         }
         self.volume = (self.volume + 0.02 * notches).clamp(0.0, 1.0);
         self.vol_disp.go(self.volume, 0.17, Ease::CubicOut);
@@ -944,7 +1023,51 @@ impl App {
         self.sync_glyph(false);
         self.btn = [Btn::new(); HV];
         self.sl = [Slider::new(); 2];
+        // the Music tab appears: the lyrics are exactly where the song is now
+        self.snap_lyr_layout();
+        self.lyr.resume(self.position_ms() / 1000.0);
         self.dirty = true;
+    }
+
+    /// Where everything is when the lyrics are on / off: player shift and size, card shift and opacity, button look.
+    fn lyr_rest(&self) -> (f32, f32, f32, f32, f32) {
+        if self.lyr_on {
+            (0.0, 1.0, 0.0, 1.0, 1.0)
+        } else {
+            (LYR_SHIFT, LYR_GROW, 40.0, 0.0, 0.0)
+        }
+    }
+
+    fn snap_lyr_layout(&mut self) {
+        let (dx, k, cdx, ca, b) = self.lyr_rest();
+        self.pl_dx.set(dx);
+        self.pl_k.set(k);
+        self.card_dx.set(cdx);
+        self.card_a.set(ca);
+        self.lyr_btn.set(b);
+    }
+
+    /// The "Текст" button: the card fades and slides away, the player glides to the middle and grows a little (and back).
+    fn toggle_lyrics(&mut self) {
+        use Ease::*;
+        self.lyr_on = !self.lyr_on;
+        self.lyr_save = Some(self.lyr_on);
+        let (dx, k, cdx, ca, b) = self.lyr_rest();
+        self.pl_dx.go(dx, 0.56, CubicOut);
+        self.pl_k.go(k, 0.60, CubicOut);
+        self.card_dx.go(cdx, 0.48, CubicOut);
+        self.card_a.go(ca, if self.lyr_on { 0.38 } else { 0.26 }, Linear);
+        self.lyr_btn.go(b, 0.26, CubicOut);
+        if self.lyr_on {
+            self.lyr.resume(self.position_ms() / 1000.0);
+        }
+        self.dirty = true;
+    }
+
+    /// Where a rectangle of the player is now (the player may be shifted and grown around its middle).
+    fn pr(&self, r: Rect4) -> Rect4 {
+        let (k, dx) = (self.pl_k.v, self.pl_dx.v);
+        (PL_MID.0 + dx + (r.0 - PL_MID.0) * k, PL_MID.1 + (r.1 - PL_MID.1) * k, r.2 * k, r.3 * k)
     }
 
     /// The panel has faded: the content of the pill comes back and the shape springs shut.
@@ -960,6 +1083,8 @@ impl App {
         self.light = LIGHT_DEFAULT;
         self.glass = None;
         self.panel = None;
+        self.player = None;
+        self.card = None;
         self.cache = None;
         self.pill_hover = false;
         self.pill_pressed = false;
@@ -1068,22 +1193,22 @@ impl App {
                         }
                     }
                 }
-                if inside(PLAY_R, x, y) {
+                if inside(self.pr(PLAY_R), x, y) {
                     return Hit::Play;
                 }
-                if inside(PREV_R, x, y) {
+                if inside(self.pr(PREV_R), x, y) {
                     return Hit::Prev;
                 }
-                if inside(NEXT_R, x, y) {
+                if inside(self.pr(NEXT_R), x, y) {
                     return Hit::Next;
                 }
-                if inside(PROG_R, x, y) {
+                if inside(self.pr(PROG_R), x, y) {
                     return Hit::Prog;
                 }
-                if inside(VOL_R, x, y) {
+                if inside(self.pr(VOL_R), x, y) {
                     return Hit::Vol;
                 }
-                if inside(MUTE_R, x, y) {
+                if inside(self.pr(MUTE_R), x, y) {
                     return Hit::Mute;
                 }
                 Hit::Panel
@@ -1095,14 +1220,16 @@ impl App {
     fn drag_progress(&mut self) {
         if let Some(p) = self.pointer {
             let (x, _) = self.local(p);
-            self.drag_frac = Some(((x - PROG_R.0) / PROG_R.2).clamp(0.0, 1.0));
+            let r = self.pr(PROG_R);
+            self.drag_frac = Some(((x - r.0) / r.2).clamp(0.0, 1.0));
         }
     }
 
     fn drag_volume(&mut self) {
         if let Some(p) = self.pointer {
             let (x, _) = self.local(p);
-            let v = ((x - VOL_R.0) / VOL_R.2).clamp(0.0, 1.0);
+            let r = self.pr(VOL_R);
+            let v = ((x - r.0) / r.2).clamp(0.0, 1.0);
             // snap to whole percents so the player is not flooded
             let v = (v * 100.0).round() / 100.0;
             if (v - self.volume).abs() > 0.001 {
@@ -1126,15 +1253,18 @@ impl App {
                 busy |= self.btn[i].step(dt);
             }
         }
-        let rects = [PROG_R, VOL_R];
+        let rects = [self.pr(PROG_R), self.pr(VOL_R)];
+        let base_w = [PROG_R.2, VOL_R.2];
+        let kk = self.pl_k.v.max(0.1);
         let drag = [self.down == Some(Hit::Prog), self.down == Some(Hit::Vol)];
         let over = [hit == Hit::Prog, hit == Hit::Vol];
         for k in 0..2 {
             self.sl[k].update(over[k], drag[k], k == 0);
             if over[k] || drag[k] {
                 if let Some(p) = self.pointer {
-                    let x = self.local(p).0 - rects[k].0;
-                    self.tip[k] = ((x - 25.0).clamp(0.0, rects[k].2 - 50.0), (x / rects[k].2).clamp(0.0, 1.0));
+                    // the bubble lives in the player: its own (unscaled) units
+                    let x = (self.local(p).0 - rects[k].0) / kk;
+                    self.tip[k] = ((x - 25.0).clamp(0.0, base_w[k] - 50.0), (x / base_w[k]).clamp(0.0, 1.0));
                 }
             }
             busy |= self.sl[k].step(dt);
@@ -1151,7 +1281,7 @@ impl App {
     /// Moves the layers of the island. Returns true while something moves.
     fn step_layers(&mut self, dt: f32) -> bool {
         let mut busy = false;
-        for t in [&mut self.bd, &mut self.wash, &mut self.content, &mut self.content_dy, &mut self.compact, &mut self.sweep_x, &mut self.sweep_a] {
+        for t in [&mut self.bd, &mut self.wash, &mut self.content, &mut self.content_dy, &mut self.compact, &mut self.sweep_x, &mut self.sweep_a, &mut self.pl_dx, &mut self.pl_k, &mut self.card_dx, &mut self.card_a, &mut self.lyr_btn] {
             busy |= t.step(dt);
         }
         busy |= self.tint.step(dt);
@@ -1159,7 +1289,11 @@ impl App {
     }
 
     fn layers_busy(&self) -> bool {
-        [&self.bd, &self.wash, &self.content, &self.content_dy, &self.compact, &self.sweep_x, &self.sweep_a].iter().any(|t| t.active()) || self.tint.active()
+        [&self.bd, &self.wash, &self.content, &self.content_dy, &self.compact, &self.sweep_x, &self.sweep_a, &self.pl_dx, &self.pl_k, &self.card_dx, &self.card_a, &self.lyr_btn]
+            .iter()
+            .any(|t| t.active())
+            || self.tint.active()
+            || self.lyr.busy()
     }
 
     /// Advances the animation; `cursor` is the polled screen position of the mouse. Returns true when the picture changed.
@@ -1176,6 +1310,17 @@ impl App {
         let hit = self.hit();
         busy |= self.step_widgets(dt, hit);
         busy |= self.step_layers(dt);
+
+        // the lyrics: ask for the text of the song that plays, move the lines with the music
+        let showing = self.lyr_on && matches!(self.phase, Phase::Opening | Phase::Open);
+        if self.lyr_req.is_none() {
+            let m = &self.media;
+            let track = if m.active && !m.title.is_empty() { Some((m.artist.as_str(), m.title.as_str(), m.duration_ms as f32 / 1000.0)) } else { None };
+            if let Some(r) = self.lyr.sync(&mut self.fonts, showing, track) {
+                self.lyr_req = Some(r);
+            }
+        }
+        busy |= self.lyr.tick(dt, self.position_ms() / 1000.0, showing);
 
         // the pointer is a light: the rim turns so that its bright end faces the pointer (at most every 45 ms)
         let lit = self.expanded && self.phase != Phase::Closing;
@@ -1316,6 +1461,7 @@ impl App {
             return Some(16);
         }
         match self.phase {
+            Phase::Open if self.lyr_on && self.media.playing && self.lyr.follows() => Some(100),
             Phase::Open => Some(if self.media.playing { 200 } else { 300 }),
             Phase::Collapsed if self.pill.animating() => Some(33),
             Phase::Collapsed if self.pill.pending() => Some(60),
@@ -1349,6 +1495,9 @@ impl App {
         let rr = self.r.x.min(wd / 2.0).min(hd / 2.0).max(1.0) * s;
         let shape = Shape { x: ix, y: iy, w: wpx, h: hpx, r: rr };
 
+        if self.expanded && self.card_a.v > 0.003 {
+            self.ensure_card();
+        }
         // an open, motionless panel: everything but the rim light comes from the cache
         let cacheable = self.phase == Phase::Open && self.springs_settled() && !self.layers_busy();
         let key = if cacheable {
@@ -1386,13 +1535,25 @@ impl App {
         Frame { x: fx as i32, y: fy as i32, w: fw, h: fh, bgra }
     }
 
-    /// Everything that changes the look of the contents of the panel (not its place, size or material).
-    fn content_key(&self) -> u64 {
+    /// What the strip with the tabs, the close button and the "Текст" button looks like (and nothing else).
+    fn chrome_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.cover_id, self.scale.to_bits()).hash(&mut h);
-        for b in &self.btn {
-            (q(b.hov.v), q(b.sc.v)).hash(&mut h);
+        self.scale.to_bits().hash(&mut h);
+        for i in [1usize, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18] {
+            (q(self.btn[i].hov.v), q(self.btn[i].sc.v)).hash(&mut h);
+        }
+        q(self.lyr_btn.v).hash(&mut h);
+        h.finish()
+    }
+
+    /// What the player looks like: cover, title, sliders, buttons.
+    fn player_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.cover_id, self.scale.to_bits(), q(self.pl_k.v)).hash(&mut h);
+        for i in [2usize, 3, 4, 17] {
+            (q(self.btn[i].hov.v), q(self.btn[i].sc.v)).hash(&mut h);
         }
         for sl in &self.sl {
             (q(sl.th.v), q(sl.knob_a.v), q(sl.knob_s.v), q(sl.tip_a.v)).hash(&mut h);
@@ -1411,20 +1572,53 @@ impl App {
         h.finish()
     }
 
-    /// The contents of the panel at full size, on a see-through picture. It does not depend on the place or the size of
-    /// the island: while the island grows or shrinks, this picture is only uncovered through the island shape.
+    /// Everything that changes the look of the open panel (not its place, size or material).
+    fn content_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.chrome_key(), self.player_key(), self.card_rev, q(self.pl_dx.v), q(self.card_dx.v), q(self.card_a.v)).hash(&mut h);
+        h.finish()
+    }
+
+    /// The strip with the tabs and the buttons, at full size, on a see-through picture. It does not depend on the place or
+    /// the size of the island: while the island grows or shrinks, this picture is only uncovered through the island shape.
     fn ensure_panel(&mut self) {
-        let key = self.content_key();
+        let key = self.chrome_key();
         if matches!(&self.panel, Some((k, _)) if *k == key) {
             return;
         }
         let t_panel = std::time::Instant::now();
         let s = self.scale;
-        let mut p = pm((PANEL_W * s).round() as u32, (PANEL_H * s).round() as u32);
-        self.draw_panel(&mut p);
+        let mut p = pm((PANEL_W * s).round() as u32, (CHROME_H * s).round() as u32);
+        self.draw_chrome(&mut p);
         self.panel = Some((key, p));
         self.stats.panel_builds += 1;
         self.stats.panel_ms += t_panel.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// The player on its own picture: drawn at its current size (it may be grown), so that the letters stay sharp.
+    fn ensure_player(&mut self) {
+        let key = self.player_key();
+        if matches!(&self.player, Some((k, _)) if *k == key) {
+            return;
+        }
+        let t_panel = std::time::Instant::now();
+        let s2 = self.scale * self.pl_k.v;
+        let mut p = pm((PL_BOX.2 * s2).ceil() as u32, (PL_BOX.3 * s2).ceil() as u32);
+        self.draw_player(&mut p, s2);
+        self.player = Some((key, p));
+        self.stats.panel_builds += 1;
+        self.stats.panel_ms += t_panel.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// The lyrics card, drawn again when the text moved.
+    fn ensure_card(&mut self) {
+        let dirty = self.lyr.take_dirty();
+        if dirty || self.card.is_none() || self.card_s != self.scale.to_bits() {
+            self.card = Some(self.lyr.draw(&mut self.fonts, self.scale));
+            self.card_s = self.scale.to_bits();
+            self.card_rev = self.card_rev.wrapping_add(1);
+        }
     }
 
     /// The shadow, then the island layer by layer.
@@ -1437,6 +1631,7 @@ impl App {
         let content_a = self.content.v;
         if content_a > 0.003 {
             self.ensure_panel();
+            self.ensure_player();
         }
         let compact = if self.compact.v > 0.003 { self.pill.layer(&mut self.fonts, s, shape.x, shape.y, shape.w, self.cover_small.as_ref()) } else { None };
 
@@ -1449,13 +1644,27 @@ impl App {
             _ => None,
         };
         let mat = Material { glass, tint: self.tint.value(), wash: if self.wash.v > 0.004 { Some((self.wash_rgb, self.wash.v)) } else { None } };
-        let mut layers: Vec<LayerRef> = Vec::with_capacity(2);
+        let mut layers: Vec<LayerRef> = Vec::with_capacity(4);
         if let Some((l, ox, oy)) = &compact {
             layers.push(LayerRef { pix: l, left: *ox, top: *oy as f32, alpha: self.compact.v });
         }
         if content_a > 0.003 {
+            let dy = top as f32 + self.content_dy.v * s;
+            // behind everything: the lyrics card (it slides away and fades when the lyrics are off)
+            if self.card_a.v > 0.003 {
+                if let Some(c) = &self.card {
+                    layers.push(LayerRef { pix: c, left: left + ((CARD_R.0 + self.card_dx.v) * s).round() as i32, top: dy + CARD_R.1 * s, alpha: content_a * self.card_a.v });
+                }
+            }
+            // the player: it is drawn at its own size, and put so that its middle lands where it should
+            if let Some((_, p)) = &self.player {
+                let s2 = s * self.pl_k.v;
+                let dl = ((PL_MID.0 + self.pl_dx.v) * s - (PL_MID.0 - PL_BOX.0) * s2).round() as i32;
+                let dt = (PL_MID.1 * s - (PL_MID.1 - PL_BOX.1) * s2).round();
+                layers.push(LayerRef { pix: p, left: left + dl, top: dy + dt, alpha: content_a });
+            }
             if let Some((_, p)) = &self.panel {
-                layers.push(LayerRef { pix: p, left, top: top as f32 + self.content_dy.v * s, alpha: content_a });
+                layers.push(LayerRef { pix: p, left, top: dy, alpha: content_a });
             }
         }
         let sweep = if self.sweep_a.v > 0.004 { Some(Sweep { x: self.sweep_x.v, alpha: self.sweep_a.v }) } else { None };
@@ -1465,9 +1674,9 @@ impl App {
 
     // ---- the music tab
 
-    fn draw_panel(&mut self, pm: &mut Pixmap) {
+    /// The strip at the top: the tabs, the close button and the "Текст" button.
+    fn draw_chrome(&mut self, pm: &mut Pixmap) {
         let s = self.scale;
-        let m = self.media.clone();
         let btn = self.btn;
         let x = |v: f32| v * s;
         let y = |v: f32| v * s;
@@ -1508,6 +1717,38 @@ impl App {
                 stroke(pm, &p, white(1.0), 1.7 * k * s, true, None);
             }
         }
+
+        // the "Текст" button
+        {
+            let r = (CARD_R.0 + CARD_R.2 - 10.0 - self.lyr_w, CARD_R.1 + 10.0, self.lyr_w, 30.0);
+            let on = self.lyr_btn.v;
+            let fg = 0.627 + 0.373 * on;
+            icon_button(pm, s, r, btn[18], 0.094 + 0.141 * on, 12.0);
+            let k = btn[18].sc.v;
+            let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+            let ox = |v: f32| x(cx + (v - r.2 / 2.0) * k);
+            let f = 14.0 / 24.0 * k * s;
+            let (ix, iy) = (ox(12.0), y(cy) - 7.0 * k * s);
+            let mut pb = PathBuilder::new();
+            for (x0, y0, x1) in [(4.0f32, 6.5f32, 20.0f32), (4.0, 12.0, 15.0), (4.0, 17.5, 11.0)] {
+                pb.move_to(ix + x0 * f, iy + y0 * f);
+                pb.line_to(ix + x1 * f, iy + y0 * f);
+            }
+            if let Some(p) = pb.finish() {
+                stroke(pm, &p, white(fg), 2.4 * f, true, None);
+            }
+            self.fonts.draw(pm, "Текст", ox(12.0 + 14.0 + 7.0), y(cy) + (-11.5 * LINE / 2.0 + ASC * 11.5) * k * s, 11.5 * k * s, white(fg), true);
+        }
+    }
+
+    /// The player: cover, title, artist, progress, buttons, volume. `s` = pixels per DIP of this picture (the player may be
+    /// grown); the picture starts at `PL_BOX`.
+    fn draw_player(&mut self, pm: &mut Pixmap, s: f32) {
+        let m = self.media.clone();
+        let btn = self.btn;
+        let x = |v: f32| (v - PL_BOX.0) * s;
+        let y = |v: f32| (v - PL_BOX.1) * s;
+        let sh = |r: Rect4| (r.0 - PL_BOX.0, r.1 - PL_BOX.1, r.2, r.3);
 
         // ---- cover: a soft shadow, the picture (or a pale tile with a note), a thin border
         let (cx0, cy0, cs) = (x(PL_CX - 88.0), y(COVER_Y), 176.0 * s);
@@ -1553,7 +1794,7 @@ impl App {
         // ---- progress
         let frac = self.frac();
         let pos = if self.drag_frac.is_some() { frac * m.duration_ms as f32 } else { self.position_ms() };
-        draw_slider(pm, &mut self.fonts, s, PROG_R, frac, self.sl[0], self.tip[0], &if m.duration_ms > 0 { fmt_time(self.tip[0].1 * m.duration_ms as f32) } else { "–:––".to_string() });
+        draw_slider(pm, &mut self.fonts, s, sh(PROG_R), frac, self.sl[0], self.tip[0], &if m.duration_ms > 0 { fmt_time(self.tip[0].1 * m.duration_ms as f32) } else { "–:––".to_string() });
         let left = fmt_time(pos);
         let right = if m.duration_ms > 0 { format!("-{}", fmt_time(m.duration_ms as f32 - pos)) } else { "-0:00".to_string() };
         let tb = y(TIME_TOP + ASC * 10.5);
@@ -1589,56 +1830,17 @@ impl App {
 
         // ---- volume
         {
-            icon_button(pm, s, MUTE_R, btn[17], 0.0, 11.0);
+            icon_button(pm, s, sh(MUTE_R), btn[17], 0.0, 11.0);
             let k = btn[17].sc.v;
             let (c0, c1) = (MUTE_R.0 + 13.0, MUTE_R.1 + 11.0);
             let f = 15.0 / 24.0 * k * s;
             icon_speaker24(pm, x(c0) - 12.0 * f, y(c1) - 12.0 * f, f, self.muted, white(0.9), white(0.9), [255, 69, 58, 255]);
             let shown = if self.muted { 0.0 } else { self.vol_disp.v };
-            draw_slider(pm, &mut self.fonts, s, VOL_R, shown, self.sl[1], self.tip[1], &format!("{}%", (self.tip[1].1 * 100.0).round() as i32));
+            draw_slider(pm, &mut self.fonts, s, sh(VOL_R), shown, self.sl[1], self.tip[1], &format!("{}%", (self.tip[1].1 * 100.0).round() as i32));
             let pct = format!("{}%", (self.vol_disp.v * 100.0).round() as i32);
             self.fonts.draw_right(pm, &pct, x(PL_X + PL_W), y(VOL_TOP + 14.0 + 11.0 * LINE / -2.0 + ASC * 11.0), 11.0 * s, white(0.627), false);
         }
 
-        // ---- the lyrics card (the lyrics themselves come later: it shows what the old island shows without them)
-        if let Some(p) = rrect(x(CARD_R.0), y(CARD_R.1), CARD_R.2 * s, CARD_R.3 * s, 26.0 * s) {
-            fill(pm, &p, white(0.0627), None);
-        }
-        if let Some(p) = rrect(x(CARD_R.0) + 0.5 * s, y(CARD_R.1) + 0.5 * s, (CARD_R.2 - 1.0) * s, (CARD_R.3 - 1.0) * s, 25.5 * s) {
-            stroke(pm, &p, white(0.086), 1.0 * s, false, None);
-        }
-        {
-            let msg = if m.active { "Текст песни появится здесь" } else { "Включи музыку — здесь появится текст" };
-            let lines = self.fonts.wrap(msg, 12.5 * s, false, 220.0 * s, 3);
-            let h_stack = 44.0 * LINE + 8.0 + lines.len() as f32 * 12.5 * LINE;
-            let top = CARD_R.1 + CARD_R.3 / 2.0 - h_stack / 2.0;
-            let cxm = CARD_R.0 + CARD_R.2 / 2.0;
-            self.fonts.draw_center(pm, "♪", x(cxm), y(top + ASC * 44.0), 44.0 * s, white(0.19), false);
-            let mut ty = top + 44.0 * LINE + 8.0;
-            for l in &lines {
-                self.fonts.draw_center(pm, l, x(cxm), y(ty + ASC * 12.5), 12.5 * s, white(0.5), false);
-                ty += 12.5 * LINE;
-            }
-        }
-        // the "Текст" button
-        {
-            let r = (CARD_R.0 + CARD_R.2 - 10.0 - self.lyr_w, CARD_R.1 + 10.0, self.lyr_w, 30.0);
-            icon_button(pm, s, r, btn[18], 0.235, 12.0);
-            let k = btn[18].sc.v;
-            let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
-            let ox = |v: f32| x(cx + (v - r.2 / 2.0) * k);
-            let f = 14.0 / 24.0 * k * s;
-            let (ix, iy) = (ox(12.0), y(cy) - 7.0 * k * s);
-            let mut pb = PathBuilder::new();
-            for (x0, y0, x1) in [(4.0f32, 6.5f32, 20.0f32), (4.0, 12.0, 15.0), (4.0, 17.5, 11.0)] {
-                pb.move_to(ix + x0 * f, iy + y0 * f);
-                pb.line_to(ix + x1 * f, iy + y0 * f);
-            }
-            if let Some(p) = pb.finish() {
-                stroke(pm, &p, white(1.0), 2.4 * f, true, None);
-            }
-            self.fonts.draw(pm, "Текст", ox(12.0 + 14.0 + 7.0), y(cy) + (-11.5 * LINE / 2.0 + ASC * 11.5) * k * s, 11.5 * k * s, white(1.0), true);
-        }
     }
 }
 

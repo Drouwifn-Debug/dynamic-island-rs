@@ -1,7 +1,8 @@
 //! The window of the island: a layered, always-on-top window that is as big as the island (plus its shadow) and is
 //! moved / resized with every frame. Pixels with zero alpha let the mouse through, so the island never blocks anything.
 
-use super::{log, winrt, MediaMsg};
+use super::{log, net, winrt, MediaMsg};
+use dynamic_island::lyrics::LyrRequest;
 use dynamic_island::media::Cmd;
 use dynamic_island::pill::{Battery, Clock};
 use dynamic_island::text::Fonts;
@@ -99,6 +100,7 @@ struct State {
     app: App,
     rx: Receiver<MediaMsg>,
     tx_cmd: Sender<Cmd>,
+    tx_lyr: Sender<LyrRequest>,
     dib: Dib,
     last: Instant,
     timer_ms: u32,
@@ -184,6 +186,12 @@ unsafe fn capture(hwnd: HWND, x: i32, y: i32, wd: i32, ht: i32) -> Option<Vec<u8
 unsafe fn after(st: &mut State) {
     for c in st.app.take_commands() {
         let _ = st.tx_cmd.send(c);
+    }
+    if let Some(r) = st.app.take_lyrics_request() {
+        let _ = st.tx_lyr.send(r);
+    }
+    if let Some(on) = st.app.take_lyrics_setting() {
+        super::save_setting("lyrics", if on { "1" } else { "0" });
     }
     if let Some(req) = st.app.take_backdrop_request() {
         // keep the island above everything else, then look at what is behind it
@@ -320,6 +328,7 @@ unsafe fn drain_media(st: &mut State) {
             MediaMsg::State(s) => st.app.set_media(s),
             MediaMsg::Cover(c) => st.app.set_cover(c),
             MediaMsg::Volume(v, m) => st.app.set_volume(v, m),
+            MediaMsg::Lyrics(r) => st.app.set_lyrics(r),
         }
     }
 }
@@ -668,6 +677,8 @@ pub fn run() {
 
         let (tx_media, rx_media) = channel::<MediaMsg>();
         let (tx_cmd, rx_cmd) = channel::<Cmd>();
+        let (tx_lyr, rx_lyr) = channel::<LyrRequest>();
+        net::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_lyr);
         winrt::spawn(hwnd as isize, WM_MEDIA, tx_media, rx_cmd);
 
         // the pacer: wakes the interface once per screen refresh, but only while something moves
@@ -689,9 +700,10 @@ pub fn run() {
             .ok()
             .map(|h| h.thread().clone());
 
-        let app = App::new(fonts, scale, screen);
+        let mut app = App::new(fonts, scale, screen);
+        app.set_lyrics_on(super::load_setting("lyrics").map(|v| v != "0").unwrap_or(true));
         ST.with(|c| {
-            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0 });
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_lyr, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0 });
         });
         tray_add(hwnd);
         log(&format!("started: dpi scale {}, screen {}x{}", scale, screen.2, screen.3));

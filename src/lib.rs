@@ -3,6 +3,8 @@ pub mod backdrop;
 pub mod compose;
 pub mod draw;
 pub mod lens;
+pub mod lyrics;
+pub mod lyrview;
 pub mod media;
 pub mod pill;
 pub mod spring;

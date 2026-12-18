@@ -3,6 +3,7 @@
 
 use dynamic_island::media::{Cmd, Cover, MediaState};
 use dynamic_island::pill::{Battery, Clock, IdleText, MusicText};
+use dynamic_island::lyrics::{LyrResult, LyrState};
 use dynamic_island::text::Fonts;
 use dynamic_island::ui::{App, Frame, Phase};
 
@@ -225,6 +226,19 @@ fn pills(desk: &(usize, usize, Vec<u8>), scale: f32, out: &str) {
     eprintln!("pills: {} states", strips.len());
 }
 
+/// A synchronised text of 40 lines, one every 5 seconds; some of the lines are long.
+fn fake_lyrics(key: &str) -> LyrResult {
+    let texts: Vec<String> = (0..40)
+        .map(|i| match i % 4 {
+            0 => format!("I said ooh, I'm blinded by the lights {}", i),
+            1 => "Can't sleep until I feel your touch".to_string(),
+            2 => "Hey".to_string(),
+            _ => "I'm running out of time, cause I can see the sun light up the sky".to_string(),
+        })
+        .collect();
+    LyrResult { key: key.to_string(), state: LyrState::Ok, synced: true, times: (0..40).map(|i| i as f32 * 5.0).collect(), texts }
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "preview_out".into());
     let scale: f32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
@@ -302,7 +316,20 @@ fn main() {
     let n = st.frames.max(1) as f32;
     eprintln!("  per frame: build {:.2} ms, rim {:.2} ms, shadow {:.2} ms (max {:.1})", st.build_ms / n, st.rim_ms / n, st.shadow_ms / n, st.max_ms);
     eprintln!("  panel redrawn {} times, {:.1} ms each", st.panel_builds, st.panel_ms / st.panel_builds.max(1) as f32);
-    run(&mut app, 0.6, Some((center.0 + (10.0 * scale) as i32, (200.0 * scale) as i32)));
+    // the text: the question goes to the internet thread, the answer comes back
+    let over_card = Some((center.0 + (10.0 * scale) as i32, (200.0 * scale) as i32));
+    let mut asked = None;
+    for _ in 0..90 {
+        // the search waits 0.7 s of real time for the length of the track
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        app.tick(1.0 / 60.0, over_card);
+        if let Some(r) = app.take_lyrics_request() {
+            asked = Some(r.clone());
+            app.set_lyrics(fake_lyrics(&r.key));
+        }
+    }
+    eprintln!("lyrics question: {:?}", asked);
+    assert!(asked.is_some(), "the island must ask for the lyrics");
     let t0 = std::time::Instant::now();
     for _ in 0..10 {
         let _ = app.render();
@@ -310,8 +337,68 @@ fn main() {
     eprintln!("render open panel: {:?} per frame", t0.elapsed() / 10);
     save("5_open", &mut app);
 
-    // 4. pointer on the play button
+    // the song goes to the next line: frames of the glide
     let (cx, top) = (desk.0 as f32 / 2.0, 10.0 * scale);
+    app.set_media(MediaState { active: true, title: "Blinding Lights".into(), artist: "The Weeknd".into(), album: "After Hours".into(), source: "Spotify".into(), playing: true, position_ms: 64_400, duration_ms: 200_000 });
+    let mut k = 0;
+    let (mut glide_total, mut glide_worst) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    for step in 0..60 {
+        let t = std::time::Instant::now();
+        let changed = app.tick(1.0 / 60.0, over_card);
+        if changed {
+            let _ = app.render();
+        }
+        glide_total += t.elapsed();
+        glide_worst = glide_worst.max(t.elapsed());
+        if [14, 20, 24, 30, 40].contains(&step) {
+            k += 1;
+            save(&format!("12_lyr_glide_{}", k), &mut app);
+        }
+    }
+    eprintln!("lyrics glide: avg {:?}, worst {:?} per frame (tick + render)", glide_total / 60, glide_worst);
+    // the wheel over the text
+    app.wheel(-2.0);
+    run(&mut app, 0.5, over_card);
+    save("12_lyr_wheel", &mut app);
+    run(&mut app, 4.0, over_card);
+    save("12_lyr_back", &mut app);
+
+    // the "Текст" button: off (the player glides to the middle), a hover on the moved play button, and on again
+    let btn = (cx - 330.0 * scale + 594.0 * scale, top + 87.0 * scale);
+    app.pointer_down(btn.0 as i32, btn.1 as i32);
+    app.pointer_up(btn.0 as i32, btn.1 as i32);
+    assert_eq!(app.take_lyrics_setting(), Some(false));
+    let mut k = 0;
+    let (mut off_total, mut off_worst) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    for step in 0..60 {
+        let t = std::time::Instant::now();
+        let changed = app.tick(1.0 / 60.0, Some((btn.0 as i32, btn.1 as i32)));
+        if changed {
+            let _ = app.render();
+        }
+        off_total += t.elapsed();
+        off_worst = off_worst.max(t.elapsed());
+        if [3, 8, 14, 24, 40].contains(&step) {
+            k += 1;
+            save(&format!("13_off_{}", k), &mut app);
+        }
+    }
+    eprintln!("lyrics off: avg {:?}, worst {:?} per frame (tick + render)", off_total / 60, off_worst);
+    let pp = (cx, top + 414.3 * scale);
+    run(&mut app, 0.4, Some((pp.0 as i32, pp.1 as i32)));
+    save("13_off_hover_play", &mut app);
+    app.pointer_down(btn.0 as i32, btn.1 as i32);
+    app.pointer_up(btn.0 as i32, btn.1 as i32);
+    assert_eq!(app.take_lyrics_setting(), Some(true));
+    let mut k = 0;
+    for step in 0..60 {
+        app.tick(1.0 / 60.0, Some((btn.0 as i32, btn.1 as i32)));
+        if [4, 12, 24].contains(&step) {
+            k += 1;
+            save(&format!("14_on_{}", k), &mut app);
+        }
+    }
+    run(&mut app, 0.5, over_card);
     let p = (cx - 330.0 * scale + 169.0 * scale, top + 402.0 * scale);
     run(&mut app, 0.3, Some((p.0 as i32, p.1 as i32)));
     save("6_open_hover_play", &mut app);
