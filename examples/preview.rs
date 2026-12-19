@@ -4,6 +4,7 @@
 use dynamic_island::media::{Cmd, Cover, MediaState};
 use dynamic_island::pill::{Battery, Clock, IdleText, MusicText};
 use dynamic_island::lyrics::{LyrResult, LyrState};
+use dynamic_island::sysview::SysSample;
 use dynamic_island::text::Fonts;
 use dynamic_island::ui::{App, Frame, Phase};
 
@@ -239,6 +240,84 @@ fn fake_lyrics(key: &str) -> LyrResult {
     LyrResult { key: key.to_string(), state: LyrState::Ok, synced: true, times: (0..40).map(|i| i as f32 * 5.0).collect(), texts }
 }
 
+fn sys_sample(k: f32) -> SysSample {
+    // a busy minute: the load goes up and down
+    SysSample {
+        cpu: (35.0 + 30.0 * (k * 0.35).sin() + if k > 24.0 { 30.0 } else { 0.0 }).clamp(2.0, 99.0),
+        cpu_name: "AMD Ryzen 5 5600 6-Core Processor".into(),
+        threads: 12,
+        cpu_temp: 58.0 + k * 0.4,
+        gpu: (20.0 + 15.0 * (k * 0.5).cos() + k).clamp(1.0, 99.0),
+        gpu_name: "NVIDIA GeForce RTX 3060".into(),
+        vram: 3.4,
+        vram_total: 12.0,
+        gpu_temp: 52.0,
+        ram: 61.0 + (k * 0.2).sin() * 3.0,
+        ram_used: 9.8,
+        ram_total: 16.0,
+        net_down: (400_000.0 + 1_800_000.0 * (k * 0.3).sin().abs()) * if k as i32 % 7 == 3 { 3.0 } else { 1.0 },
+        net_up: 60_000.0 + 90_000.0 * (k * 0.9).cos().abs(),
+    }
+}
+
+fn tabs(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32, Option<(i32, i32)>)) {
+    let sys = app.tab_point(3);
+    let todo = app.tab_point(1);
+    let music = app.tab_point(0);
+    // click "Система": the plate glides, the grey placeholders shimmer
+    app.pointer_down(sys.0, sys.1);
+    app.pointer_up(sys.0, sys.1);
+    assert_eq!(app.tab(), 3);
+    assert!(app.sys_wanted());
+    let mut k = 0;
+    for step in 0..40 {
+        app.tick(1.0 / 60.0, Some(sys));
+        if [3, 9, 20, 39].contains(&step) {
+            k += 1;
+            save(&format!("15_sys_open_{}", k), app);
+        }
+    }
+    // the readings come once a second for a minute; then the cost of a frame that redraws the cards
+    for sec in 0..62 {
+        app.set_sys(sys_sample(sec as f32));
+        run(app, 1.0, Some(sys));
+        if sec == 1 {
+            save("15_sys_first", app);
+        }
+    }
+    let t = std::time::Instant::now();
+    for i in 0..30 {
+        app.set_sys(sys_sample(70.0 + i as f32));
+        app.tick(1.0 / 60.0, Some(sys));
+        let _ = app.render();
+    }
+    eprintln!("system tab: {:.2} ms per frame (cards drawn again every frame)", t.elapsed().as_secs_f32() * 1000.0 / 30.0);
+    save("15_sys_full", app);
+    // hot card (the processor is above 90 %)
+    let mut s = sys_sample(30.0);
+    s.cpu = 96.0;
+    s.cpu_temp = 88.0;
+    s.gpu_temp = 74.0;
+    app.set_sys(s);
+    run(app, 1.2, Some(sys));
+    save("15_sys_hot", app);
+    // a tab that is not ready
+    app.pointer_down(todo.0, todo.1);
+    app.pointer_up(todo.0, todo.1);
+    assert!(!app.sys_wanted());
+    run(app, 0.1, Some(todo));
+    save("16_soon_fade", app);
+    run(app, 0.6, Some(todo));
+    save("16_soon", app);
+    // back to the music
+    app.pointer_down(music.0, music.1);
+    app.pointer_up(music.0, music.1);
+    run(app, 0.12, Some(music));
+    save("17_music_back_fade", app);
+    run(app, 0.8, Some(music));
+    save("17_music_back", app);
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "preview_out".into());
     let scale: f32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
@@ -441,5 +520,8 @@ fn main() {
     app.provide_backdrop(&raw, req.w as usize, req.h as usize);
     run(&mut app, 1.2, Some(center));
     save("11_open_empty", &mut app);
+
+    // 8. the tabs: "Система" (placeholders, then the numbers), a tab that is not ready, and back to the music
+    tabs(&mut app, &save, &run);
     eprintln!("done");
 }

@@ -1,7 +1,7 @@
 //! The window of the island: a layered, always-on-top window that is as big as the island (plus its shadow) and is
 //! moved / resized with every frame. Pixels with zero alpha let the mouse through, so the island never blocks anything.
 
-use super::{log, net, winrt, MediaMsg};
+use super::{log, net, sys, winrt, MediaMsg};
 use dynamic_island::lyrics::LyrRequest;
 use dynamic_island::media::Cmd;
 use dynamic_island::pill::{Battery, Clock};
@@ -193,6 +193,8 @@ unsafe fn after(st: &mut State) {
     if let Some(on) = st.app.take_lyrics_setting() {
         super::save_setting("lyrics", if on { "1" } else { "0" });
     }
+    // the tab "Система" is open: the sampler reads the system (otherwise it sleeps)
+    sys::ON.store(st.app.sys_wanted(), Ordering::Release);
     if let Some(req) = st.app.take_backdrop_request() {
         // keep the island above everything else, then look at what is behind it
         SetWindowPos(st.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -329,6 +331,7 @@ unsafe fn drain_media(st: &mut State) {
             MediaMsg::Cover(c) => st.app.set_cover(c),
             MediaMsg::Volume(v, m) => st.app.set_volume(v, m),
             MediaMsg::Lyrics(r) => st.app.set_lyrics(r),
+            MediaMsg::Sys(r) => st.app.set_sys(r),
         }
     }
 }
@@ -679,6 +682,7 @@ pub fn run() {
         let (tx_cmd, rx_cmd) = channel::<Cmd>();
         let (tx_lyr, rx_lyr) = channel::<LyrRequest>();
         net::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_lyr);
+        sys::spawn(hwnd as isize, WM_MEDIA, tx_media.clone());
         winrt::spawn(hwnd as isize, WM_MEDIA, tx_media, rx_cmd);
 
         // the pacer: wakes the interface once per screen refresh, but only while something moves

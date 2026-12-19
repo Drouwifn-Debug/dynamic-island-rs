@@ -16,6 +16,7 @@ use crate::lyrview::LyrView;
 use crate::media::{Cmd, Cover, MediaState};
 use crate::pill::{self, Battery, Clock, Pill};
 use crate::spring::Spring;
+use crate::sysview::{self, SysSample, SysView};
 use crate::text::Fonts;
 use crate::theme;
 use crate::tween::{Ease, Tween, Tween4};
@@ -31,6 +32,9 @@ pub const TOP: f32 = 10.0;
 pub const MARGIN: f32 = 40.0;
 
 const TABS: [&str; 10] = ["Музыка", "Дела", "Погода", "Система", "Звук", "Буфер", "Сайты", "Полка", "Вид", "Ещё"];
+
+const TAB_MUSIC: usize = 0;
+const TAB_SYS: usize = 3;
 
 // Segoe UI as WPF lays it out: the line is 1.33 em high, the baseline 1.079 em below its top
 const ASC: f32 = 1.079;
@@ -71,8 +75,12 @@ const PL_MID: (f32, f32) = (PL_CX, 280.0);
 /// With the lyrics off the player glides to the middle of the panel and grows a little
 const LYR_SHIFT: f32 = 161.0;
 const LYR_GROW: f32 = 1.1;
-/// The strip of the panel with the tabs, the close button and the "Текст" button
+/// The strip of the panel with the tabs and the close button
 const CHROME_H: f32 = 110.0;
+/// Where a tab shows its contents (DIP): the section of the old island, margin 26, 62, 26, 22
+const SEC: Rect4 = (26.0, 62.0, sysview::W, sysview::H);
+/// The "Текст" button may grow and overshoot a little: this much room around it
+const LB_PAD: f32 = 5.0;
 
 fn inside(r: Rect4, x: f32, y: f32) -> bool {
     x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
@@ -361,6 +369,22 @@ pub struct App {
     tabs: Vec<(f32, f32)>,
     lyr_w: f32,
 
+    // the tabs: which one is open, the light plate under it (place and width), how "active" the text of each one looks, and the
+    // fade / slide of the contents that appear when the tab changes
+    tab: usize,
+    ind_x: Tween,
+    ind_w: Tween,
+    tab_a: [Tween; 10],
+    sec_a: Tween,
+    sec_dy: Tween,
+    // the tab "Система"
+    sys: SysView,
+    sys_key: u64,
+    /// the contents of a tab other than the music (and a key of what it looks like)
+    tab_pix: Option<(u64, Pixmap)>,
+    /// the "Текст" button of the music tab
+    lyrbtn: Option<(u64, Pixmap)>,
+
     phase: Phase,
     t_phase: f32,
     /// the shape of the island: width, height and corner radius are three springs with the same feel
@@ -509,12 +533,25 @@ impl App {
             x += w + 18.0 + 2.0;
         }
         let lyr_w = 12.0 + 14.0 + 7.0 + fonts.measure("Текст", 11.5, true) + 13.0;
+        let first = tabs[TAB_MUSIC];
+        let mut tab_a = [Tween::new(0.0); 10];
+        tab_a[TAB_MUSIC].set(1.0);
         let mut a = App {
             fonts,
             scale,
             screen,
             tabs,
             lyr_w,
+            tab: TAB_MUSIC,
+            ind_x: Tween::new(first.0),
+            ind_w: Tween::new(first.1),
+            tab_a,
+            sec_a: Tween::new(1.0),
+            sec_dy: Tween::new(0.0),
+            sys: SysView::new(),
+            sys_key: 0,
+            tab_pix: None,
+            lyrbtn: None,
             phase: Phase::Collapsed,
             t_phase: 0.0,
             w: Spring::new(PILL_W),
@@ -688,6 +725,19 @@ impl App {
         self.dirty = true;
     }
 
+    /// The "Система" tab is open: the platform has to read the load of the system (once a second). It costs nothing otherwise.
+    pub fn sys_wanted(&self) -> bool {
+        self.tab == TAB_SYS && matches!(self.phase, Phase::Opening | Phase::Open)
+    }
+
+    /// A reading of the load of the system (it is dropped if the tab is not open any more).
+    pub fn set_sys(&mut self, s: SysSample) {
+        if self.sys_wanted() {
+            self.sys.receive(&s);
+            self.dirty = true;
+        }
+    }
+
     pub fn set_clock(&mut self, c: Clock) {
         if self.pill.set_clock(c) {
             self.dirty = true;
@@ -728,6 +778,19 @@ impl App {
     pub fn set_pill_options(&mut self, o: pill::Options) {
         self.pill.set_options(&mut self.fonts, o);
         self.dirty = true;
+    }
+
+    /// The middle of a tab on the screen (physical pixels), for tests and the preview.
+    pub fn tab_point(&self, i: usize) -> (i32, i32) {
+        let s = self.scale;
+        let (cx, top) = self.anchor();
+        let (tx, tw) = self.tabs[i];
+        ((cx - PANEL_W * s / 2.0 + (tx + tw / 2.0) * s).round() as i32, (top + (TAB_Y + TAB_H / 2.0) * s).round() as i32)
+    }
+
+    /// Which tab is open (0 = "Музыка").
+    pub fn tab(&self) -> usize {
+        self.tab
     }
 
     pub fn take_stats(&mut self) -> RenderStats {
@@ -872,6 +935,7 @@ impl App {
                 self.muted = !self.muted;
             }
             Hit::Lyr => self.toggle_lyrics(),
+            Hit::Tab(i) => self.set_tab(i),
             _ => {}
         }
     }
@@ -883,7 +947,7 @@ impl App {
             return;
         }
         // over the text the wheel scrolls the lyrics
-        if h == Hit::Panel && self.lyr_on && self.phase == Phase::Open && self.lyr.has_text() {
+        if h == Hit::Panel && self.tab == TAB_MUSIC && self.lyr_on && self.phase == Phase::Open && self.lyr.has_text() {
             if let Some(p) = self.pointer {
                 let (x, y) = self.local(p);
                 if inside((CARD_R.0 + 1.0, CARD_R.1 + 1.0, CARD_R.2 - 2.0, CARD_R.3 - 2.0), x, y) {
@@ -1023,9 +1087,68 @@ impl App {
         self.sync_glyph(false);
         self.btn = [Btn::new(); HV];
         self.sl = [Slider::new(); 2];
-        // the Music tab appears: the lyrics are exactly where the song is now
+        // the tab that was open last appears at once (no animation)
+        self.snap_tab();
+        self.sys_key = 0;
+        self.tab_pix = None;
+        // the Music tab: the lyrics are exactly where the song is now
         self.snap_lyr_layout();
         self.lyr.resume(self.position_ms() / 1000.0);
+        self.dirty = true;
+    }
+
+    /// The place of the "Текст" button (DIP): the top right corner of the lyrics card.
+    fn lyr_rect(&self) -> Rect4 {
+        (CARD_R.0 + CARD_R.2 - 10.0 - self.lyr_w, CARD_R.1 + 10.0, self.lyr_w, 30.0)
+    }
+
+    /// The tab that was open is open again (no animation): the plate under it, the colour of the labels, the contents.
+    fn snap_tab(&mut self) {
+        let (x, w) = self.tabs[self.tab];
+        self.ind_x.set(x);
+        self.ind_w.set(w);
+        for (i, t) in self.tab_a.iter_mut().enumerate() {
+            t.set(if i == self.tab { 1.0 } else { 0.0 });
+        }
+        self.sec_a.set(1.0);
+        self.sec_dy.set(0.0);
+        if self.tab == TAB_SYS {
+            self.sys.reset();
+        }
+    }
+
+    /// A click on a tab: the light plate glides to it (340 ms, a little overshoot), the labels change colour (240 ms), the old
+    /// contents vanish at once and the new ones fade in while they glide up 10 px (240 ms).
+    fn set_tab(&mut self, i: usize) {
+        use Ease::*;
+        if i == self.tab || i >= TABS.len() || self.phase != Phase::Open {
+            return;
+        }
+        let prev = self.tab;
+        self.tab = i;
+        let (x, w) = self.tabs[i];
+        self.ind_x.go(x, 0.34, BackOut(0.6));
+        self.ind_w.go(w, 0.34, BackOut(0.6));
+        for (k, t) in self.tab_a.iter_mut().enumerate() {
+            t.go(if k == i { 1.0 } else { 0.0 }, 0.24, Linear);
+        }
+        self.sec_a.set(0.0);
+        self.sec_a.go(1.0, 0.24, Linear);
+        self.sec_dy.set(10.0);
+        self.sec_dy.go(0.0, 0.24, CubicOut);
+        // the tab "Система" starts from grey placeholders; the music tab shows the lyrics where the song is now
+        if i == TAB_SYS {
+            self.sys.reset();
+            self.sys_key = 0;
+        }
+        if i == TAB_MUSIC && self.lyr_on {
+            self.lyr.resume(self.position_ms() / 1000.0);
+        }
+        if prev == TAB_MUSIC {
+            self.down = None;
+            self.drag_frac = None;
+        }
+        self.tab_pix = None;
         self.dirty = true;
     }
 
@@ -1085,6 +1208,8 @@ impl App {
         self.panel = None;
         self.player = None;
         self.card = None;
+        self.tab_pix = None;
+        self.lyrbtn = None;
         self.cache = None;
         self.pill_hover = false;
         self.pill_pressed = false;
@@ -1182,8 +1307,7 @@ impl App {
                 if inside(CLOSE_R, x, y) {
                     return Hit::Close;
                 }
-                let lyr = (CARD_R.0 + CARD_R.2 - 10.0 - self.lyr_w, CARD_R.1 + 10.0, self.lyr_w, 30.0);
-                if inside(lyr, x, y) {
+                if self.tab == TAB_MUSIC && inside(self.lyr_rect(), x, y) {
                     return Hit::Lyr;
                 }
                 if y >= TAB_Y && y < TAB_Y + TAB_H {
@@ -1192,6 +1316,10 @@ impl App {
                             return Hit::Tab(i);
                         }
                     }
+                }
+                // the rest belongs to the music tab
+                if self.tab != TAB_MUSIC {
+                    return Hit::Panel;
                 }
                 if inside(self.pr(PLAY_R), x, y) {
                     return Hit::Play;
@@ -1281,7 +1409,10 @@ impl App {
     /// Moves the layers of the island. Returns true while something moves.
     fn step_layers(&mut self, dt: f32) -> bool {
         let mut busy = false;
-        for t in [&mut self.bd, &mut self.wash, &mut self.content, &mut self.content_dy, &mut self.compact, &mut self.sweep_x, &mut self.sweep_a, &mut self.pl_dx, &mut self.pl_k, &mut self.card_dx, &mut self.card_a, &mut self.lyr_btn] {
+        for t in [&mut self.bd, &mut self.wash, &mut self.content, &mut self.content_dy, &mut self.compact, &mut self.sweep_x, &mut self.sweep_a, &mut self.pl_dx, &mut self.pl_k, &mut self.card_dx, &mut self.card_a, &mut self.lyr_btn, &mut self.ind_x, &mut self.ind_w, &mut self.sec_a, &mut self.sec_dy] {
+            busy |= t.step(dt);
+        }
+        for t in self.tab_a.iter_mut() {
             busy |= t.step(dt);
         }
         busy |= self.tint.step(dt);
@@ -1289,11 +1420,12 @@ impl App {
     }
 
     fn layers_busy(&self) -> bool {
-        [&self.bd, &self.wash, &self.content, &self.content_dy, &self.compact, &self.sweep_x, &self.sweep_a, &self.pl_dx, &self.pl_k, &self.card_dx, &self.card_a, &self.lyr_btn]
+        [&self.bd, &self.wash, &self.content, &self.content_dy, &self.compact, &self.sweep_x, &self.sweep_a, &self.pl_dx, &self.pl_k, &self.card_dx, &self.card_a, &self.lyr_btn, &self.ind_x, &self.ind_w, &self.sec_a, &self.sec_dy]
             .iter()
             .any(|t| t.active())
+            || self.tab_a.iter().any(|t| t.active())
             || self.tint.active()
-            || self.lyr.busy()
+            || (self.tab == TAB_MUSIC && self.lyr.busy())
     }
 
     /// Advances the animation; `cursor` is the polled screen position of the mouse. Returns true when the picture changed.
@@ -1312,7 +1444,7 @@ impl App {
         busy |= self.step_layers(dt);
 
         // the lyrics: ask for the text of the song that plays, move the lines with the music
-        let showing = self.lyr_on && matches!(self.phase, Phase::Opening | Phase::Open);
+        let showing = self.lyr_on && self.tab == TAB_MUSIC && matches!(self.phase, Phase::Opening | Phase::Open);
         if self.lyr_req.is_none() {
             let m = &self.media;
             let track = if m.active && !m.title.is_empty() { Some((m.artist.as_str(), m.title.as_str(), m.duration_ms as f32 / 1000.0)) } else { None };
@@ -1321,6 +1453,17 @@ impl App {
             }
         }
         busy |= self.lyr.tick(dt, self.position_ms() / 1000.0, showing);
+
+        // the tab "Система": its charts glide and its placeholders shimmer (the picture is drawn again only when it changed)
+        let sys_live = self.sys_wanted();
+        if sys_live {
+            self.sys.tick(dt);
+            let k = self.sys.key();
+            if k != self.sys_key {
+                self.sys_key = k;
+                changed = true;
+            }
+        }
 
         // the pointer is a light: the rim turns so that its bright end faces the pointer (at most every 45 ms)
         let lit = self.expanded && self.phase != Phase::Closing;
@@ -1417,7 +1560,7 @@ impl App {
                         self.outside_t = 0.0;
                     }
                 }
-                if self.media.playing || self.drag_frac.is_some() {
+                if self.tab == TAB_MUSIC && (self.media.playing || self.drag_frac.is_some()) {
                     let key = ((self.position_ms() / 250.0) as u64) * 4 + (self.drag_frac.is_some() as u64);
                     if key != self.last_key {
                         self.last_key = key;
@@ -1461,8 +1604,9 @@ impl App {
             return Some(16);
         }
         match self.phase {
-            Phase::Open if self.lyr_on && self.media.playing && self.lyr.follows() => Some(100),
-            Phase::Open => Some(if self.media.playing { 200 } else { 300 }),
+            Phase::Open if self.tab == TAB_SYS && self.sys.live() => Some(33),
+            Phase::Open if self.tab == TAB_MUSIC && self.lyr_on && self.media.playing && self.lyr.follows() => Some(100),
+            Phase::Open => Some(if self.tab == TAB_MUSIC && self.media.playing { 200 } else { 300 }),
             Phase::Collapsed if self.pill.animating() => Some(33),
             Phase::Collapsed if self.pill.pending() => Some(60),
             Phase::Collapsed => None,
@@ -1495,7 +1639,7 @@ impl App {
         let rr = self.r.x.min(wd / 2.0).min(hd / 2.0).max(1.0) * s;
         let shape = Shape { x: ix, y: iy, w: wpx, h: hpx, r: rr };
 
-        if self.expanded && self.card_a.v > 0.003 {
+        if self.expanded && self.tab == TAB_MUSIC && self.card_a.v > 0.003 {
             self.ensure_card();
         }
         // an open, motionless panel: everything but the rim light comes from the cache
@@ -1540,10 +1684,32 @@ impl App {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.scale.to_bits().hash(&mut h);
-        for i in [1usize, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18] {
+        for i in [1usize, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
             (q(self.btn[i].hov.v), q(self.btn[i].sc.v)).hash(&mut h);
         }
-        q(self.lyr_btn.v).hash(&mut h);
+        (q(self.ind_x.v), q(self.ind_w.v)).hash(&mut h);
+        for t in &self.tab_a {
+            q(t.v).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// What the "Текст" button looks like.
+    fn lyrbtn_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.scale.to_bits(), self.lyr_w.to_bits(), q(self.btn[18].hov.v), q(self.btn[18].sc.v), q(self.lyr_btn.v)).hash(&mut h);
+        h.finish()
+    }
+
+    /// What the contents of a tab other than the music look like.
+    fn tab_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.tab, self.scale.to_bits()).hash(&mut h);
+        if self.tab == TAB_SYS {
+            self.sys.key().hash(&mut h);
+        }
         h.finish()
     }
 
@@ -1576,7 +1742,12 @@ impl App {
     fn content_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.chrome_key(), self.player_key(), self.card_rev, q(self.pl_dx.v), q(self.card_dx.v), q(self.card_a.v)).hash(&mut h);
+        (self.chrome_key(), self.tab).hash(&mut h);
+        if self.tab == TAB_MUSIC {
+            (self.player_key(), self.lyrbtn_key(), self.card_rev, q(self.pl_dx.v), q(self.card_dx.v), q(self.card_a.v)).hash(&mut h);
+        } else {
+            self.tab_key().hash(&mut h);
+        }
         h.finish()
     }
 
@@ -1611,6 +1782,33 @@ impl App {
         self.stats.panel_ms += t_panel.elapsed().as_secs_f32() * 1000.0;
     }
 
+    /// The contents of a tab other than the music, at the size of the section (it is drawn again when it changed).
+    fn ensure_tab_panel(&mut self) {
+        let key = self.tab_key();
+        if matches!(&self.tab_pix, Some((k, _)) if *k == key) {
+            return;
+        }
+        let t_panel = std::time::Instant::now();
+        let s = self.scale;
+        let p = if self.tab == TAB_SYS { self.sys.draw(&mut self.fonts, s) } else { self.draw_soon(s) };
+        self.tab_pix = Some((key, p));
+        self.stats.panel_builds += 1;
+        self.stats.panel_ms += t_panel.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// The "Текст" button on its own small picture.
+    fn ensure_lyrbtn(&mut self) {
+        let key = self.lyrbtn_key();
+        if matches!(&self.lyrbtn, Some((k, _)) if *k == key) {
+            return;
+        }
+        let s = self.scale;
+        let r = self.lyr_rect();
+        let mut p = pm(((r.2 + 2.0 * LB_PAD) * s).ceil() as u32, ((r.3 + 2.0 * LB_PAD) * s).ceil() as u32);
+        self.draw_lyr_button(&mut p);
+        self.lyrbtn = Some((key, p));
+    }
+
     /// The lyrics card, drawn again when the text moved.
     fn ensure_card(&mut self) {
         let dirty = self.lyr.take_dirty();
@@ -1631,7 +1829,12 @@ impl App {
         let content_a = self.content.v;
         if content_a > 0.003 {
             self.ensure_panel();
-            self.ensure_player();
+            if self.tab == TAB_MUSIC {
+                self.ensure_player();
+                self.ensure_lyrbtn();
+            } else {
+                self.ensure_tab_panel();
+            }
         }
         let compact = if self.compact.v > 0.003 { self.pill.layer(&mut self.fonts, s, shape.x, shape.y, shape.w, self.cover_small.as_ref()) } else { None };
 
@@ -1644,24 +1847,35 @@ impl App {
             _ => None,
         };
         let mat = Material { glass, tint: self.tint.value(), wash: if self.wash.v > 0.004 { Some((self.wash_rgb, self.wash.v)) } else { None } };
-        let mut layers: Vec<LayerRef> = Vec::with_capacity(4);
+        let mut layers: Vec<LayerRef> = Vec::with_capacity(5);
         if let Some((l, ox, oy)) = &compact {
             layers.push(LayerRef { pix: l, left: *ox, top: *oy as f32, alpha: self.compact.v });
         }
         if content_a > 0.003 {
             let dy = top as f32 + self.content_dy.v * s;
-            // behind everything: the lyrics card (it slides away and fades when the lyrics are off)
-            if self.card_a.v > 0.003 {
-                if let Some(c) = &self.card {
-                    layers.push(LayerRef { pix: c, left: left + ((CARD_R.0 + self.card_dx.v) * s).round() as i32, top: dy + CARD_R.1 * s, alpha: content_a * self.card_a.v });
+            // when the tab changes, the new contents fade in and glide up a little
+            let (sec_a, sdy) = (content_a * self.sec_a.v, self.sec_dy.v * s);
+            if self.tab == TAB_MUSIC {
+                // behind everything: the lyrics card (it slides away and fades when the lyrics are off)
+                if self.card_a.v > 0.003 {
+                    if let Some(c) = &self.card {
+                        layers.push(LayerRef { pix: c, left: left + ((CARD_R.0 + self.card_dx.v) * s).round() as i32, top: dy + sdy + CARD_R.1 * s, alpha: sec_a * self.card_a.v });
+                    }
                 }
-            }
-            // the player: it is drawn at its own size, and put so that its middle lands where it should
-            if let Some((_, p)) = &self.player {
-                let s2 = s * self.pl_k.v;
-                let dl = ((PL_MID.0 + self.pl_dx.v) * s - (PL_MID.0 - PL_BOX.0) * s2).round() as i32;
-                let dt = (PL_MID.1 * s - (PL_MID.1 - PL_BOX.1) * s2).round();
-                layers.push(LayerRef { pix: p, left: left + dl, top: dy + dt, alpha: content_a });
+                // the player: it is drawn at its own size, and put so that its middle lands where it should
+                if let Some((_, p)) = &self.player {
+                    let s2 = s * self.pl_k.v;
+                    let dl = ((PL_MID.0 + self.pl_dx.v) * s - (PL_MID.0 - PL_BOX.0) * s2).round() as i32;
+                    let dt = (PL_MID.1 * s - (PL_MID.1 - PL_BOX.1) * s2).round();
+                    layers.push(LayerRef { pix: p, left: left + dl, top: dy + sdy + dt, alpha: sec_a });
+                }
+                // the "Текст" button lies over the card and does not hide with it
+                if let Some((_, p)) = &self.lyrbtn {
+                    let r = self.lyr_rect();
+                    layers.push(LayerRef { pix: p, left: left + ((r.0 - LB_PAD) * s).round() as i32, top: dy + sdy + (r.1 - LB_PAD) * s, alpha: sec_a });
+                }
+            } else if let Some((_, p)) = &self.tab_pix {
+                layers.push(LayerRef { pix: p, left: left + (SEC.0 * s).round() as i32, top: dy + sdy + SEC.1 * s, alpha: sec_a });
             }
             if let Some((_, p)) = &self.panel {
                 layers.push(LayerRef { pix: p, left, top: dy, alpha: content_a });
@@ -1681,12 +1895,9 @@ impl App {
         let x = |v: f32| v * s;
         let y = |v: f32| v * s;
 
-        // ---- tabs: the light plate of the active one is behind the buttons
-        {
-            let (tx, tw) = self.tabs[0];
-            if let Some(p) = rrect(x(tx), y(TAB_Y), tw * s, TAB_H * s, 14.0 * s) {
-                fill(pm, &p, [242, 242, 242, 255], None);
-            }
+        // ---- tabs: the light plate of the open one (it glides from tab to tab) is behind the buttons
+        if let Some(p) = rrect(x(self.ind_x.v), y(TAB_Y), self.ind_w.v.max(1.0) * s, TAB_H * s, 14.0 * s) {
+            fill(pm, &p, [242, 242, 242, 255], None);
         }
         for (i, name) in TABS.iter().enumerate() {
             let (tx, tw) = self.tabs[i];
@@ -1698,7 +1909,10 @@ impl App {
                     fill(pm, &p, white(b.hov.v), None);
                 }
             }
-            let col = if i == 0 { [22, 22, 28, 255] } else { white(0.6) };
+            // the label fades from white (65 %) to dark while the tab becomes the open one
+            let a = self.tab_a[i].v.clamp(0.0, 1.0);
+            let mix = |from: f32, to: f32| (from + (to - from) * a).round().clamp(0.0, 255.0) as u8;
+            let col = [mix(255.0, 14.0), mix(255.0, 14.0), mix(255.0, 18.0), mix(166.0, 255.0)];
             self.fonts.draw_center(pm, name, x(cx), y(cy + (7.0 + ASC * TAB_FONT - TAB_H / 2.0) * k), TAB_FONT * k * s, col, true);
         }
 
@@ -1717,28 +1931,44 @@ impl App {
                 stroke(pm, &p, white(1.0), 1.7 * k * s, true, None);
             }
         }
+    }
 
-        // the "Текст" button
-        {
-            let r = (CARD_R.0 + CARD_R.2 - 10.0 - self.lyr_w, CARD_R.1 + 10.0, self.lyr_w, 30.0);
-            let on = self.lyr_btn.v;
-            let fg = 0.627 + 0.373 * on;
-            icon_button(pm, s, r, btn[18], 0.094 + 0.141 * on, 12.0);
-            let k = btn[18].sc.v;
-            let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
-            let ox = |v: f32| x(cx + (v - r.2 / 2.0) * k);
-            let f = 14.0 / 24.0 * k * s;
-            let (ix, iy) = (ox(12.0), y(cy) - 7.0 * k * s);
-            let mut pb = PathBuilder::new();
-            for (x0, y0, x1) in [(4.0f32, 6.5f32, 20.0f32), (4.0, 12.0, 15.0), (4.0, 17.5, 11.0)] {
-                pb.move_to(ix + x0 * f, iy + y0 * f);
-                pb.line_to(ix + x1 * f, iy + y0 * f);
-            }
-            if let Some(p) = pb.finish() {
-                stroke(pm, &p, white(fg), 2.4 * f, true, None);
-            }
-            self.fonts.draw(pm, "Текст", ox(12.0 + 14.0 + 7.0), y(cy) + (-11.5 * LINE / 2.0 + ASC * 11.5) * k * s, 11.5 * k * s, white(fg), true);
+    /// The "Текст" button on its own picture: `LB_PAD` of room all around it (it grows and overshoots a little).
+    fn draw_lyr_button(&mut self, pm: &mut Pixmap) {
+        let s = self.scale;
+        let x = |v: f32| v * s;
+        let y = |v: f32| v * s;
+        let b = self.btn[18];
+        let r = (LB_PAD, LB_PAD, self.lyr_w, 30.0);
+        let on = self.lyr_btn.v;
+        let fg = 0.627 + 0.373 * on;
+        icon_button(pm, s, r, b, 0.094 + 0.141 * on, 12.0);
+        let k = b.sc.v;
+        let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+        let ox = |v: f32| x(cx + (v - r.2 / 2.0) * k);
+        let f = 14.0 / 24.0 * k * s;
+        let (ix, iy) = (ox(12.0), y(cy) - 7.0 * k * s);
+        let mut pb = PathBuilder::new();
+        for (x0, y0, x1) in [(4.0f32, 6.5f32, 20.0f32), (4.0, 12.0, 15.0), (4.0, 17.5, 11.0)] {
+            pb.move_to(ix + x0 * f, iy + y0 * f);
+            pb.line_to(ix + x1 * f, iy + y0 * f);
         }
+        if let Some(p) = pb.finish() {
+            stroke(pm, &p, white(fg), 2.4 * f, true, None);
+        }
+        self.fonts.draw(pm, "Текст", ox(12.0 + 14.0 + 7.0), y(cy) + (-11.5 * LINE / 2.0 + ASC * 11.5) * k * s, 11.5 * k * s, white(fg), true);
+    }
+
+    /// A tab whose contents are not moved to the new version yet.
+    fn draw_soon(&mut self, s: f32) -> Pixmap {
+        let mut p = pm((SEC.2 * s).round() as u32, (SEC.3 * s).round() as u32);
+        let (l1, l2, gap) = (17.0 * LINE, 12.5 * LINE, 6.0);
+        let top = (SEC.3 - (l1 + gap + l2)) / 2.0;
+        let cx = SEC.2 / 2.0 * s;
+        let name = TABS[self.tab];
+        self.fonts.draw_center(&mut p, name, cx, (top + ASC * 17.0) * s, 17.0 * s, white(0.9), true);
+        self.fonts.draw_center(&mut p, "Эта вкладка скоро появится", cx, (top + l1 + gap + ASC * 12.5) * s, 12.5 * s, white(0.5), false);
+        p
     }
 
     /// The player: cover, title, artist, progress, buttons, volume. `s` = pixels per DIP of this picture (the player may be

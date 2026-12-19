@@ -2,6 +2,7 @@
 
 use dynamic_island::lyrics::LyrResult;
 use dynamic_island::media::{Cover, MediaState};
+use dynamic_island::sysview::SysSample;
 
 /// What the media thread tells the interface.
 pub enum MediaMsg {
@@ -11,6 +12,8 @@ pub enum MediaMsg {
     Volume(f32, bool),
     /// the answer of the lyrics thread
     Lyrics(LyrResult),
+    /// the load of the system (only while the tab "Система" is open)
+    Sys(SysSample),
 }
 
 /// A tiny log file (%LOCALAPPDATA%\\DynamicIslandRs\\log.txt): the program has no console, so this is how errors can be seen.
@@ -54,6 +57,8 @@ pub fn save_setting(name: &str, value: &str) {
 
 #[cfg(any(windows, fakewin))]
 mod net;
+#[cfg(any(windows, fakewin))]
+mod sys;
 #[cfg(any(windows, fakewin))]
 mod win;
 #[cfg(any(windows, fakewin))]

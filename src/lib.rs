@@ -8,7 +8,11 @@ pub mod lyrview;
 pub mod media;
 pub mod pill;
 pub mod spring;
+pub mod sysview;
 pub mod text;
 pub mod theme;
 pub mod tween;
 pub mod ui;
+
+#[cfg(test)]
+mod tabs_tests;
