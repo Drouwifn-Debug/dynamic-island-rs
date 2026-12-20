@@ -2,6 +2,8 @@
 //! moved / resized with every frame. Pixels with zero alpha let the mouse through, so the island never blocks anything.
 
 use super::{log, mixer, net, sys, winrt, MediaMsg};
+use dynamic_island::calendar::Now;
+use dynamic_island::field::{Key, Mods};
 use dynamic_island::lyrics::LyrRequest;
 use dynamic_island::media::Cmd;
 use dynamic_island::pill::{Battery, Clock};
@@ -15,7 +17,10 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::*;
+use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::*;
+use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
@@ -113,6 +118,11 @@ struct State {
     anim_start: Option<Instant>,
     anim_frames: u32,
     anim_present_ms: f32,
+    /// a text box has the keyboard: the window is active, the program that had the keyboard before is remembered
+    kbd: bool,
+    prev_fg: HWND,
+    /// the first half of a character outside the basic plane (WM_CHAR delivers UTF-16)
+    hi_surrogate: u16,
 }
 
 thread_local! {
@@ -202,6 +212,23 @@ unsafe fn after(st: &mut State) {
     sys::ON.store(st.app.sys_wanted(), Ordering::Release);
     // the tab "Звук" is open: the mixer lists the programs that make sound
     mixer::ON.store(st.app.sound_wanted(), Ordering::Release);
+    // the tab "Дела": the keyboard, the files, the clipboard, the sound of a reminder
+    let want = st.app.keyboard_wanted();
+    if want && !st.kbd {
+        keyboard_grab(st);
+    } else if !want && st.kbd {
+        keyboard_release(st);
+    }
+    if let Some((todos, events)) = st.app.take_todo_save() {
+        super::save_file("todos.txt", &todos);
+        super::save_file("events.txt", &events);
+    }
+    if let Some(text) = st.app.take_clipboard() {
+        clipboard_set(st.hwnd, &text);
+    }
+    if let Some(now) = st.app.take_beep() {
+        MessageBeep(if now { MB_ICONEXCLAMATION } else { MB_ICONASTERISK });
+    }
     if let Some(req) = st.app.take_backdrop_request() {
         // keep the island above everything else, then look at what is behind it
         SetWindowPos(st.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -320,6 +347,7 @@ unsafe fn poll_system(st: &mut State) {
     let mut t: SYSTEMTIME = std::mem::zeroed();
     GetLocalTime(&mut t);
     st.app.set_clock(Clock { hour: t.wHour as u8, minute: t.wMinute as u8, weekday: t.wDayOfWeek as u8, day: t.wDay as u8, month: t.wMonth as u8 });
+    st.app.set_now(Now::new(t.wYear as i64, t.wMonth as i64, t.wDay as i64, t.wHour as i64, t.wMinute as i64, t.wSecond as i64));
     let mut p: SYSTEM_POWER_STATUS = std::mem::zeroed();
     if GetSystemPowerStatus(&mut p) != 0 {
         // BatteryFlag bit 128 = there is no battery; BatteryLifePercent 255 = unknown
@@ -329,6 +357,121 @@ unsafe fn poll_system(st: &mut State) {
             st.app.set_battery(None);
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------- keyboard and clipboard
+
+/// A text box was clicked: the window becomes the active one so that it gets the keys. (Normally it never takes the focus.)
+unsafe fn keyboard_grab(st: &mut State) {
+    st.kbd = true;
+    st.hi_surrogate = 0;
+    let fg = GetForegroundWindow();
+    st.prev_fg = if fg == st.hwnd { null_mut() } else { fg };
+    let ex = GetWindowLongPtrW(st.hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(st.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE as isize));
+    SetForegroundWindow(st.hwnd);
+    if GetForegroundWindow() != st.hwnd && !fg.is_null() {
+        // Windows did not allow it: borrow the input queue of the program that is in front for a moment
+        let cur = GetCurrentThreadId();
+        let other = GetWindowThreadProcessId(fg, null_mut());
+        if other != 0 && other != cur {
+            AttachThreadInput(cur, other, 1);
+            SetForegroundWindow(st.hwnd);
+            AttachThreadInput(cur, other, 0);
+        }
+    }
+    SetFocus(st.hwnd);
+}
+
+/// The text box is done: the window does not take the focus any more, and the keyboard goes back to the program that had it
+/// (but only if the user did not click into another one meanwhile).
+unsafe fn keyboard_release(st: &mut State) {
+    st.kbd = false;
+    let mine = GetForegroundWindow() == st.hwnd;
+    let ex = GetWindowLongPtrW(st.hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(st.hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE as isize);
+    if mine && !st.prev_fg.is_null() && IsWindow(st.prev_fg) != 0 {
+        SetForegroundWindow(st.prev_fg);
+    }
+    st.prev_fg = null_mut();
+}
+
+/// CF_UNICODETEXT
+const CF_TEXT_W: u32 = 13;
+
+unsafe fn clipboard_get(hwnd: HWND) -> Option<String> {
+    if OpenClipboard(hwnd) == 0 {
+        return None;
+    }
+    let mut out = None;
+    let h = GetClipboardData(CF_TEXT_W);
+    if !h.is_null() {
+        let p = GlobalLock(h) as *const u16;
+        if !p.is_null() {
+            let mut n = 0;
+            while n < 10_000 && *p.add(n) != 0 {
+                n += 1;
+            }
+            out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    out
+}
+
+unsafe fn clipboard_set(hwnd: HWND, text: &str) {
+    let data: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = data.len() * 2;
+    let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if h.is_null() {
+        return;
+    }
+    let p = GlobalLock(h) as *mut u16;
+    if p.is_null() {
+        GlobalFree(h);
+        return;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+    GlobalUnlock(h);
+    if OpenClipboard(hwnd) == 0 {
+        GlobalFree(h);
+        return;
+    }
+    EmptyClipboard();
+    // the clipboard owns the memory after this
+    if SetClipboardData(CF_TEXT_W, h).is_null() {
+        GlobalFree(h);
+    }
+    CloseClipboard();
+}
+
+fn key_down(st: &mut State, vk: u32) -> bool {
+    let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+    let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+    let mods = Mods { shift, ctrl };
+    let key = match vk as u16 {
+        VK_BACK => Key::Backspace,
+        VK_DELETE => Key::Delete,
+        VK_LEFT => Key::Left,
+        VK_RIGHT => Key::Right,
+        VK_HOME => Key::Home,
+        VK_END => Key::End,
+        VK_RETURN => Key::Enter,
+        VK_ESCAPE => Key::Escape,
+        0x41 if ctrl => Key::SelectAll,
+        0x43 if ctrl => Key::Copy,
+        0x58 if ctrl => Key::Cut,
+        0x56 if ctrl => {
+            if let Some(t) = unsafe { clipboard_get(st.hwnd) } {
+                st.app.text_input(&t);
+            }
+            return true;
+        }
+        _ => return false,
+    };
+    st.app.key_down(key, mods);
+    true
 }
 
 unsafe fn drain_media(st: &mut State) {
@@ -410,6 +553,43 @@ fn with_state(f: impl FnOnce(&mut State)) {
 unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) -> Option<LRESULT> {
     match msg {
         WM_MOUSEACTIVATE => Some(MA_NOACTIVATE as LRESULT),
+        WM_KEYDOWN if st.kbd => {
+            let used = key_down(st, wp as u32);
+            after(st);
+            if used {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        WM_CHAR if st.kbd => {
+            // letters, digits, punctuation: Windows has already applied the keyboard layout (Cyrillic too)
+            let u = wp as u16;
+            if (0xD800..0xDC00).contains(&u) {
+                st.hi_surrogate = u;
+            } else {
+                let ch = if (0xDC00..0xE000).contains(&u) {
+                    let hi = std::mem::take(&mut st.hi_surrogate);
+                    char::decode_utf16([hi, u]).next().and_then(|r| r.ok())
+                } else {
+                    st.hi_surrogate = 0;
+                    char::from_u32(u as u32)
+                };
+                if let Some(c) = ch {
+                    if !c.is_control() {
+                        st.app.text_input(&c.to_string());
+                        after(st);
+                    }
+                }
+            }
+            Some(0)
+        }
+        WM_KILLFOCUS if st.kbd => {
+            // the user clicked into another program: the text box lets go
+            st.app.keyboard_lost();
+            after(st);
+            None
+        }
         WM_MOUSEMOVE => {
             if !st.tracking {
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
@@ -715,9 +895,10 @@ pub fn run() {
             .map(|h| h.thread().clone());
 
         let mut app = App::new(fonts, scale, screen);
+        app.load_todo(&super::load_file("todos.txt"), &super::load_file("events.txt"));
         app.set_lyrics_on(super::load_setting("lyrics").map(|v| v != "0").unwrap_or(true));
         ST.with(|c| {
-            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0 });
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0 });
         });
         tray_add(hwnd);
         log(&format!("started: dpi scale {}, screen {}x{}", scale, screen.2, screen.3));

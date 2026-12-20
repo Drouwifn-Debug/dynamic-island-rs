@@ -157,3 +157,118 @@ fn the_sound_tab_lists_programs_and_sends_what_the_user_does() {
     assert_eq!(app.sound().rows(), 2);
     run(&mut app, 0.5, pill);
 }
+
+#[test]
+fn the_todo_tab_takes_tasks_and_events_and_asks_for_the_keyboard_only_while_a_box_is_in_use() {
+    use crate::calendar::{stamp, to_text, Now};
+    use crate::field::{Key, Mods};
+    use crate::todoview::TodoView;
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let pill = (960, 24);
+    // Wednesday 16 December 2026, 21:07
+    app.set_now(Now::new(2026, 12, 16, 21, 7, 0));
+    app.load_todo("00000001\t0\tкупить молоко\n00000002\t1\tотчёт\nbroken line\n", &format!("{}\tВрач\n", to_text(stamp(2026, 12, 17, 15, 30))));
+    assert_eq!(app.take_todo_save(), None, "loading is not a change");
+    run(&mut app, 0.3, pill);
+    click(&mut app, pill);
+    app.backdrop_failed();
+    run(&mut app, 1.0, pill);
+
+    assert!(!app.keyboard_wanted());
+    let p = app.tab_point(1);
+    click(&mut app, p);
+    assert_eq!(app.tab(), 1);
+    run(&mut app, 0.8, p);
+    assert_eq!(app.todo().task_count(), 2);
+    assert_eq!(app.todo().hero_lines(), ("Через 18 ч 23 мин".to_string(), "Врач".to_string(), "Завтра · 15:30".to_string()));
+    assert!(!app.keyboard_wanted(), "looking at the tab does not take the keyboard");
+
+    // a click in the box of tasks: the keyboard is wanted, text goes there, Enter makes a task
+    let t = app.section_point(TodoView::td_field_point());
+    click(&mut app, t);
+    assert!(app.keyboard_wanted());
+    app.text_input("Позвонить маме");
+    app.key_down(Key::Enter, Mods::default());
+    run(&mut app, 0.3, t);
+    assert_eq!(app.todo().task_texts(), vec![("Позвонить маме".to_string(), false), ("купить молоко".to_string(), false), ("отчёт".to_string(), true)]);
+    let (todos, events) = app.take_todo_save().expect("the new task is written");
+    assert!(todos.contains("\t0\tПозвонить маме\n") && todos.contains("\t1\tотчёт\n"));
+    assert!(events.contains("2026-12-17T15:30\tВрач"));
+    assert_eq!(app.take_todo_save(), None);
+
+    // a phrase for the box of events: a new event, the card shows the nearest one
+    let e = app.section_point(TodoView::ev_field_point());
+    click(&mut app, e);
+    app.text_input("через 20 мин чай");
+    app.key_down(Key::Enter, Mods::default());
+    run(&mut app, 0.5, e);
+    assert_eq!(app.todo().hero_lines().1, "чай");
+    assert_eq!(app.todo().event_rows(), 1);
+    assert!(app.take_todo_save().unwrap().1.contains("2026-12-16T21:27\tчай"));
+    // a phrase without a time: an error in the card, nothing is added, the text stays in the box
+    app.text_input("привет");
+    app.key_down(Key::Enter, Mods::default());
+    assert_eq!(app.todo().hero_lines().0, "Не понял время");
+    assert_eq!(app.take_todo_save(), None);
+    run(&mut app, 3.5, e);
+    assert_eq!(app.todo().hero_lines().0, "Через 20 мин");
+
+    // ticking a task off writes the file, the finished one goes down after a moment
+    let c = app.section_point(app.todo().check_point(0));
+    click(&mut app, c);
+    assert_eq!(app.todo().open_task_count(), 1);
+    assert!(app.take_todo_save().unwrap().0.contains("\t1\tПозвонить маме\n"));
+    run(&mut app, 1.0, c);
+    assert_eq!(app.todo().task_texts()[0], ("купить молоко".to_string(), false));
+    // the "x" of a task
+    let d = app.section_point(app.todo().td_del_point(0));
+    click(&mut app, d);
+    run(&mut app, 0.4, d);
+    assert_eq!(app.todo().task_count(), 2);
+    assert!(!app.take_todo_save().unwrap().0.contains("купить молоко"));
+
+    // Esc clears the box, a second Esc lets go of the keyboard; another tab and the island closing do the same
+    assert!(app.keyboard_wanted());
+    app.key_down(Key::Escape, Mods::default());
+    assert!(app.keyboard_wanted());
+    app.key_down(Key::Escape, Mods::default());
+    assert!(!app.keyboard_wanted());
+    click(&mut app, t);
+    assert!(app.keyboard_wanted());
+    let music = app.tab_point(0);
+    click(&mut app, music);
+    assert!(!app.keyboard_wanted());
+    let p = app.tab_point(1);
+    click(&mut app, p);
+    click(&mut app, t);
+    assert!(app.keyboard_wanted());
+    app.keyboard_lost();
+    assert!(!app.keyboard_wanted(), "another program took the keyboard");
+    app.text_input("не попадёт");
+    click(&mut app, t);
+    app.collapse();
+    assert!(!app.keyboard_wanted());
+}
+
+#[test]
+fn reminders_come_five_minutes_before_and_at_the_start() {
+    use crate::calendar::{stamp, to_text, Now};
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    app.set_now(Now::new(2026, 12, 16, 21, 0, 0));
+    app.load_todo("", &format!("{}\tСозвон\n", to_text(stamp(2026, 12, 16, 21, 10))));
+    assert_eq!(app.take_beep(), None);
+    app.set_now(Now::new(2026, 12, 16, 21, 4, 59));
+    assert_eq!(app.take_beep(), None, "5 min 1 s to go is too early");
+    app.set_now(Now::new(2026, 12, 16, 21, 5, 30));
+    assert_eq!(app.take_beep(), Some(false));
+    app.set_now(Now::new(2026, 12, 16, 21, 6, 30));
+    assert_eq!(app.take_beep(), None, "said once");
+    app.set_now(Now::new(2026, 12, 16, 21, 10, 0));
+    assert_eq!(app.take_beep(), Some(true));
+    app.set_now(Now::new(2026, 12, 16, 21, 10, 1));
+    assert_eq!(app.take_beep(), None);
+}

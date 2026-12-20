@@ -1,7 +1,9 @@
 //! Dynamic Island for PC — platform independent core.
 pub mod backdrop;
+pub mod calendar;
 pub mod compose;
 pub mod draw;
+pub mod field;
 pub mod lens;
 pub mod lyrics;
 pub mod lyrview;
@@ -11,6 +13,7 @@ pub mod soundview;
 pub mod spring;
 pub mod sysview;
 pub mod text;
+pub mod todoview;
 pub mod theme;
 pub mod tween;
 pub mod ui;

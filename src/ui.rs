@@ -8,8 +8,10 @@
 //! animations. The numbers come from that version's XAML and script.
 
 use crate::backdrop;
+use crate::calendar::Now;
 use crate::compose::{self, GlassRef, LayerRef, Material, Shape, Sweep};
 use crate::draw::*;
+use crate::field::{Key, Mods};
 use crate::lens::{render_lens, LensParams};
 use crate::lyrics::{LyrRequest, LyrResult};
 use crate::lyrview::LyrView;
@@ -20,6 +22,7 @@ use crate::soundview::{Master, MixCmd, MixItem, SndEvent, SndHit, SoundView};
 use crate::sysview::{self, SysSample, SysView};
 use crate::text::Fonts;
 use crate::theme;
+use crate::todoview::{TodoEvent, TodoHit, TodoView};
 use crate::tween::{Ease, Tween, Tween4};
 use crate::widgets::*;
 use tiny_skia::*;
@@ -36,6 +39,7 @@ pub const MARGIN: f32 = 40.0;
 const TABS: [&str; 10] = ["Музыка", "Дела", "Погода", "Система", "Звук", "Буфер", "Сайты", "Полка", "Вид", "Ещё"];
 
 const TAB_MUSIC: usize = 0;
+const TAB_TODO: usize = 1;
 const TAB_SYS: usize = 3;
 const TAB_SND: usize = 4;
 
@@ -104,6 +108,8 @@ pub enum Hit {
     Lyr,
     /// something in the "Звук" tab
     Snd(SndHit),
+    /// something in the "Дела" tab
+    Todo(TodoHit),
 }
 
 impl Hit {
@@ -244,6 +250,11 @@ pub struct App {
     sys: SysView,
     snd: SoundView,
     mix_cmds: Vec<MixCmd>,
+    todo: TodoView,
+    /// the tab "Дела" wants the files written, the clipboard filled, a sound played
+    todo_save: bool,
+    clip_out: Option<String>,
+    beep: Option<bool>,
     sys_key: u64,
     /// the contents of a tab other than the music (and a key of what it looks like)
     tab_pix: Option<(u64, Pixmap)>,
@@ -416,6 +427,10 @@ impl App {
             sys: SysView::new(),
             snd: SoundView::new(),
             mix_cmds: Vec::new(),
+            todo: TodoView::new(),
+            todo_save: false,
+            clip_out: None,
+            beep: None,
             sys_key: 0,
             tab_pix: None,
             lyrbtn: None,
@@ -628,6 +643,94 @@ impl App {
         std::mem::take(&mut self.mix_cmds)
     }
 
+    // ------------------------------------------------------------------ the tab "Дела"
+
+    /// The local time (once a second): the nearest event, the reminders ("Через 5 мин · Созвон" in the pill, a sound).
+    pub fn set_now(&mut self, n: Now) {
+        let due = self.todo.set_now(n);
+        for r in due {
+            self.pill.flash_event(&r.text, 7.0);
+            self.beep = Some(r.now);
+        }
+        self.apply_todo();
+        if self.tab == TAB_TODO {
+            self.dirty = true;
+        }
+    }
+
+    /// The saved tasks and events (the text of the two files), once at the start.
+    pub fn load_todo(&mut self, todos: &str, events: &str) {
+        self.todo.load(&mut self.fonts, todos, events);
+    }
+
+    /// The files of tasks and events have to be written: `(tasks, events)`.
+    pub fn take_todo_save(&mut self) -> Option<(String, String)> {
+        if std::mem::take(&mut self.todo_save) {
+            Some((self.todo.todos_text(), self.todo.events_text()))
+        } else {
+            None
+        }
+    }
+
+    /// A text box has the keyboard: the platform has to give it to the island window (and take it back afterwards).
+    pub fn keyboard_wanted(&self) -> bool {
+        self.tab == TAB_TODO && self.phase == Phase::Open && self.todo.wants_keyboard()
+    }
+
+    /// A key that is not a letter (Backspace, arrows, Enter, Ctrl+C ...).
+    pub fn key_down(&mut self, k: Key, m: Mods) {
+        if self.keyboard_wanted() {
+            self.todo.key_down(&mut self.fonts, k, m);
+            self.apply_todo();
+        }
+    }
+
+    /// Typed or pasted characters.
+    pub fn text_input(&mut self, s: &str) {
+        if self.keyboard_wanted() {
+            self.todo.text(s);
+            self.dirty = true;
+        }
+    }
+
+    /// The island window lost the keyboard (the user clicked into another program).
+    pub fn keyboard_lost(&mut self) {
+        self.todo.blur();
+        self.dirty = true;
+    }
+
+    /// Text for the clipboard (Ctrl+C / Ctrl+X in a text box).
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.clip_out.take()
+    }
+
+    /// A reminder sound is due: `true` = the event starts now, `false` = in five minutes.
+    pub fn take_beep(&mut self) -> Option<bool> {
+        self.beep.take()
+    }
+
+    /// Like `apply_todo`, but without waking the interface (it runs in every tick).
+    fn apply_todo_quiet(&mut self) {
+        for e in self.todo.take_events() {
+            match e {
+                TodoEvent::Save => self.todo_save = true,
+                TodoEvent::Clip(t) => self.clip_out = Some(t),
+                TodoEvent::Release => {}
+            }
+        }
+    }
+
+    fn apply_todo(&mut self) {
+        for e in self.todo.take_events() {
+            match e {
+                TodoEvent::Save => self.todo_save = true,
+                TodoEvent::Clip(t) => self.clip_out = Some(t),
+                TodoEvent::Release => {}
+            }
+        }
+        self.dirty = true;
+    }
+
     /// The volume of Windows as the "Звук" tab shows it.
     fn master(&self) -> Master {
         Master { frac: self.vol_disp.v, vol: self.volume, muted: self.muted }
@@ -737,6 +840,11 @@ impl App {
         &self.snd
     }
 
+    /// The tab "Дела" as the island knows it (for tests and the preview).
+    pub fn todo(&self) -> &TodoView {
+        &self.todo
+    }
+
     /// Which tab is open (0 = "Музыка").
     pub fn tab(&self) -> usize {
         self.tab
@@ -827,6 +935,11 @@ impl App {
                     self.apply_snd();
                 }
             }
+            Some(Hit::Todo(_)) if self.todo.dragging() => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.todo.drag_to(&mut self.fonts, x);
+                }
+            }
             _ => {}
         }
     }
@@ -849,6 +962,11 @@ impl App {
                     self.apply_snd();
                 }
             }
+            Hit::Todo(th) => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.todo.press(&mut self.fonts, th, x, false);
+                }
+            }
             _ => {}
         }
         self.dirty = true;
@@ -860,6 +978,7 @@ impl App {
         let d = self.down.take();
         self.dirty = true;
         self.snd.release();
+        self.todo.release();
         if let Some(f) = self.drag_frac.take() {
             if self.media.duration_ms > 0 {
                 let ms = (f * self.media.duration_ms as f32) as u64;
@@ -902,6 +1021,10 @@ impl App {
                 self.snd.click(sh);
                 self.apply_snd();
             }
+            Hit::Todo(th) => {
+                self.todo.click(th);
+                self.apply_todo();
+            }
             _ => {}
         }
     }
@@ -917,6 +1040,15 @@ impl App {
             if let Some((x, y)) = self.snd_local() {
                 if self.snd.wheel(x, y, notches, self.volume) {
                     self.apply_snd();
+                    return;
+                }
+            }
+        }
+        // the "Дела" tab: over a list that is longer than its window the wheel scrolls it
+        if self.tab == TAB_TODO && self.phase == Phase::Open {
+            if let Some((x, y)) = self.snd_local() {
+                if self.todo.wheel(x, y, notches) {
+                    self.dirty = true;
                     return;
                 }
             }
@@ -948,6 +1080,7 @@ impl App {
     pub fn collapse(&mut self) {
         match self.phase {
             Phase::Open | Phase::Opening => {
+                self.todo.leave();
                 self.phase = Phase::Closing;
                 self.t_phase = 0.0;
                 self.retint(0.14, true);
@@ -1127,6 +1260,13 @@ impl App {
             self.down = None;
             self.snd.leave();
         }
+        if prev == TAB_TODO {
+            self.down = None;
+            self.todo.leave();
+        }
+        if i == TAB_TODO {
+            self.todo.enter();
+        }
         self.tab_pix = None;
         self.dirty = true;
     }
@@ -1189,6 +1329,7 @@ impl App {
         self.card = None;
         self.tab_pix = None;
         self.snd.leave();
+        self.todo.leave();
         self.lyrbtn = None;
         self.cache = None;
         self.pill_hover = false;
@@ -1302,6 +1443,11 @@ impl App {
                     if self.tab == TAB_SND {
                         if let Some(h) = self.snd.hit_test(x - SEC.0, y - SEC.1) {
                             return Hit::Snd(h);
+                        }
+                    }
+                    if self.tab == TAB_TODO {
+                        if let Some(h) = self.todo.hit_test(x - SEC.0, y - SEC.1) {
+                            return Hit::Todo(h);
                         }
                     }
                     return Hit::Panel;
@@ -1442,6 +1588,14 @@ impl App {
             busy |= self.snd.step(dt, hover, down);
         }
 
+        // the tab "Дела": rows pop in, the caret blinks
+        if self.tab == TAB_TODO && matches!(self.phase, Phase::Opening | Phase::Open) {
+            let down = if let Some(Hit::Todo(h)) = self.down { Some(h) } else { None };
+            let pos = self.snd_local();
+            busy |= self.todo.step(dt, pos, down);
+            self.apply_todo_quiet();
+        }
+
         // the tab "Система": its charts glide and its placeholders shimmer (the picture is drawn again only when it changed)
         let sys_live = self.sys_wanted();
         if sys_live {
@@ -1534,7 +1688,7 @@ impl App {
                 }
             }
             Phase::Open => {
-                if self.auto_collapse && self.down.is_none() {
+                if self.auto_collapse && self.down.is_none() && !self.todo.wants_keyboard() {
                     let out = match self.pointer {
                         Some(p) => !self.inside_island(p, 16.0 * self.scale),
                         None => true,
@@ -1594,6 +1748,7 @@ impl App {
         match self.phase {
             Phase::Open if self.tab == TAB_SYS && self.sys.live() => Some(33),
             Phase::Open if self.tab == TAB_MUSIC && self.lyr_on && self.media.playing && self.lyr.follows() => Some(100),
+            Phase::Open if self.tab == TAB_TODO && self.todo.blinking() => Some(100),
             Phase::Open => Some(if self.tab == TAB_MUSIC && self.media.playing { 200 } else { 300 }),
             Phase::Collapsed if self.pill.animating() => Some(33),
             Phase::Collapsed if self.pill.pending() => Some(60),
@@ -1701,6 +1856,9 @@ impl App {
         if self.tab == TAB_SND {
             self.snd.key(self.master()).hash(&mut h);
         }
+        if self.tab == TAB_TODO {
+            self.todo.key().hash(&mut h);
+        }
         h.finish()
     }
 
@@ -1787,6 +1945,7 @@ impl App {
                 let m = self.master();
                 self.snd.draw(&mut self.fonts, s, m)
             }
+            TAB_TODO => self.todo.draw(&mut self.fonts, s),
             _ => self.draw_soon(s),
         };
         self.tab_pix = Some((key, p));

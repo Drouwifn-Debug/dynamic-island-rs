@@ -58,6 +58,31 @@ pub fn save_setting(name: &str, value: &str) {
     let _ = std::fs::write(&path, out.join("\n") + "\n");
 }
 
+/// A small file of the user (tasks, events) in %LOCALAPPDATA%\\DynamicIslandRs.
+fn data_path(name: &str) -> Option<std::path::PathBuf> {
+    std::env::var("LOCALAPPDATA").ok().map(|d| std::path::PathBuf::from(d).join("DynamicIslandRs").join(name))
+}
+
+/// The text of a file, "" if there is none yet.
+#[cfg_attr(not(any(windows, fakewin)), allow(dead_code))]
+pub fn load_file(name: &str) -> String {
+    data_path(name).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
+}
+
+/// Writes the file (first to a neighbour, then renamed, so that a crash never leaves half a file).
+#[cfg_attr(not(any(windows, fakewin)), allow(dead_code))]
+pub fn save_file(name: &str, text: &str) {
+    let Some(path) = data_path(name) else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::write(&path, text);
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 #[cfg(any(windows, fakewin))]
 mod mixer;
 #[cfg(any(windows, fakewin))]

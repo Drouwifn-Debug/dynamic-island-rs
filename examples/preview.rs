@@ -401,6 +401,108 @@ fn sound(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f3
     run(app, 0.8, Some(music));
 }
 
+fn todo(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32, Option<(i32, i32)>)) {
+    use dynamic_island::calendar::{stamp, to_text, Now};
+    use dynamic_island::field::{Key, Mods};
+    use dynamic_island::todoview::TodoView;
+    let n = Now::new(2026, 12, 16, 21, 7, 0);
+    let events = [(stamp(2026, 12, 16, 21, 12), "Созвон с командой"), (stamp(2026, 12, 17, 15, 30), "Врач"), (stamp(2026, 12, 18, 19, 0), "Кино с друзьями"), (stamp(2026, 12, 20, 11, 0), "День рождения у Миши, не забыть подарок и открытку")];
+    let events: String = events.iter().map(|(t, n)| format!("{}\t{}\n", to_text(*t), n)).collect();
+    let todos = "00000001\t0\tКупить молоко и хлеб\n00000002\t1\tОтправить отчёт\n00000003\t0\tЗаписаться к стоматологу на следующей неделе и не забыть взять страховой полис с собой\n00000004\t0\tПозвонить маме\n";
+    app.set_now(n);
+    app.load_todo(todos, &events);
+    let tab = app.tab_point(1);
+    app.pointer_down(tab.0, tab.1);
+    app.pointer_up(tab.0, tab.1);
+    assert_eq!(app.tab(), 1);
+    run(app, 0.1, Some(tab));
+    save("21_todo_open", app);
+    run(app, 0.12, Some(tab));
+    save("21_todo_rows", app);
+    run(app, 1.0, Some(tab));
+    save("21_todo_full", app);
+    // the pointer over a row of an event and over a task: the "x" shows up
+    let p = app.section_point(app.todo().ev_row_point(0));
+    run(app, 0.4, Some(p));
+    save("22_todo_hover_event", app);
+    let p = app.section_point(app.todo().check_point(0));
+    app.pointer_move(p.0, p.1);
+    run(app, 0.4, Some(p));
+    save("22_todo_hover_task", app);
+    // a click in the box of events: the keyboard is asked for, the box glows, the caret blinks
+    let f = app.section_point(TodoView::ev_field_point());
+    app.pointer_move(f.0, f.1);
+    app.pointer_down(f.0, f.1);
+    app.pointer_up(f.0, f.1);
+    assert!(app.keyboard_wanted());
+    run(app, 0.4, Some(f));
+    save("23_todo_focus", app);
+    app.text_input("завтра 10:00 Купить билеты");
+    run(app, 0.1, Some(f));
+    save("23_todo_typed", app);
+    app.key_down(Key::Enter, Mods::default());
+    run(app, 0.1, Some(f));
+    save("24_todo_added_1", app);
+    run(app, 0.8, Some(f));
+    save("24_todo_added_2", app);
+    // a phrase without a time: the card complains
+    app.text_input("привет");
+    app.key_down(Key::Enter, Mods::default());
+    run(app, 0.45, Some(f));
+    save("25_todo_error", app);
+    run(app, 3.3, Some(f));
+    save("25_todo_error_gone", app);
+    // a new task
+    let t = app.section_point(TodoView::td_field_point());
+    app.pointer_move(t.0, t.1);
+    app.pointer_down(t.0, t.1);
+    app.pointer_up(t.0, t.1);
+    app.text_input("Погладить рубашку");
+    run(app, 0.3, Some(t));
+    save("26_todo_task_typed", app);
+    app.key_down(Key::Enter, Mods::default());
+    run(app, 0.15, Some(t));
+    save("26_todo_task_added_1", app);
+    run(app, 0.6, Some(t));
+    save("26_todo_task_added_2", app);
+    // ticking the first task off: the ring fills, the text pales, later the task goes down
+    let c = app.section_point(app.todo().check_point(0));
+    app.pointer_move(c.0, c.1);
+    app.pointer_down(c.0, c.1);
+    app.pointer_up(c.0, c.1);
+    run(app, 0.15, Some(c));
+    save("27_todo_checked_1", app);
+    run(app, 1.0, Some(c));
+    save("27_todo_checked_2", app);
+    // a long selection in the box
+    app.pointer_down(t.0, t.1);
+    app.pointer_up(t.0, t.1);
+    app.text_input("и ещё одна очень длинная заметка, которая не помещается в поле");
+    app.key_down(Key::Left, Mods { shift: true, ctrl: true });
+    app.key_down(Key::Left, Mods { shift: true, ctrl: true });
+    run(app, 0.3, Some(t));
+    save("28_todo_long_text", app);
+    app.key_down(Key::Escape, Mods::default());
+    app.key_down(Key::Escape, Mods::default());
+    assert!(!app.keyboard_wanted());
+    // all tasks done and removed: the empty state
+    for _ in 0..8 {
+        if app.todo().task_count() == 0 {
+            break;
+        }
+        let d = app.section_point(app.todo().td_del_point(0));
+        app.pointer_move(d.0, d.1);
+        app.pointer_down(d.0, d.1);
+        app.pointer_up(d.0, d.1);
+        run(app, 0.3, Some(d));
+    }
+    save("29_todo_empty", app);
+    let music = app.tab_point(0);
+    app.pointer_down(music.0, music.1);
+    app.pointer_up(music.0, music.1);
+    run(app, 0.8, Some(music));
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "preview_out".into());
     let scale: f32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
@@ -609,5 +711,6 @@ fn main() {
 
     // 9. the tab "Звук"
     sound(&mut app, &save, &run);
+    todo(&mut app, &save, &run);
     eprintln!("done");
 }
