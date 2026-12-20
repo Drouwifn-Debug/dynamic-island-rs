@@ -1,10 +1,11 @@
 //! The window of the island: a layered, always-on-top window that is as big as the island (plus its shadow) and is
 //! moved / resized with every frame. Pixels with zero alpha let the mouse through, so the island never blocks anything.
 
-use super::{log, net, sys, winrt, MediaMsg};
+use super::{log, mixer, net, sys, winrt, MediaMsg};
 use dynamic_island::lyrics::LyrRequest;
 use dynamic_island::media::Cmd;
 use dynamic_island::pill::{Battery, Clock};
+use dynamic_island::soundview::MixCmd;
 use dynamic_island::text::Fonts;
 use dynamic_island::ui::{App, Frame};
 use std::cell::RefCell;
@@ -100,6 +101,7 @@ struct State {
     app: App,
     rx: Receiver<MediaMsg>,
     tx_cmd: Sender<Cmd>,
+    tx_mix: Sender<MixCmd>,
     tx_lyr: Sender<LyrRequest>,
     dib: Dib,
     last: Instant,
@@ -193,8 +195,13 @@ unsafe fn after(st: &mut State) {
     if let Some(on) = st.app.take_lyrics_setting() {
         super::save_setting("lyrics", if on { "1" } else { "0" });
     }
+    for c in st.app.take_mix_commands() {
+        let _ = st.tx_mix.send(c);
+    }
     // the tab "Система" is open: the sampler reads the system (otherwise it sleeps)
     sys::ON.store(st.app.sys_wanted(), Ordering::Release);
+    // the tab "Звук" is open: the mixer lists the programs that make sound
+    mixer::ON.store(st.app.sound_wanted(), Ordering::Release);
     if let Some(req) = st.app.take_backdrop_request() {
         // keep the island above everything else, then look at what is behind it
         SetWindowPos(st.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -332,6 +339,7 @@ unsafe fn drain_media(st: &mut State) {
             MediaMsg::Volume(v, m) => st.app.set_volume(v, m),
             MediaMsg::Lyrics(r) => st.app.set_lyrics(r),
             MediaMsg::Sys(r) => st.app.set_sys(r),
+            MediaMsg::Mix(r) => st.app.set_mix(r),
         }
     }
 }
@@ -680,9 +688,11 @@ pub fn run() {
 
         let (tx_media, rx_media) = channel::<MediaMsg>();
         let (tx_cmd, rx_cmd) = channel::<Cmd>();
+        let (tx_mix, rx_mix) = channel::<MixCmd>();
         let (tx_lyr, rx_lyr) = channel::<LyrRequest>();
         net::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_lyr);
         sys::spawn(hwnd as isize, WM_MEDIA, tx_media.clone());
+        mixer::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_mix);
         winrt::spawn(hwnd as isize, WM_MEDIA, tx_media, rx_cmd);
 
         // the pacer: wakes the interface once per screen refresh, but only while something moves
@@ -707,7 +717,7 @@ pub fn run() {
         let mut app = App::new(fonts, scale, screen);
         app.set_lyrics_on(super::load_setting("lyrics").map(|v| v != "0").unwrap_or(true));
         ST.with(|c| {
-            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_lyr, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0 });
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0 });
         });
         tray_add(hwnd);
         log(&format!("started: dpi scale {}, screen {}x{}", scale, screen.2, screen.3));

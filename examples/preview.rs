@@ -4,6 +4,7 @@
 use dynamic_island::media::{Cmd, Cover, MediaState};
 use dynamic_island::pill::{Battery, Clock, IdleText, MusicText};
 use dynamic_island::lyrics::{LyrResult, LyrState};
+use dynamic_island::soundview::{MixItem, SoundView};
 use dynamic_island::sysview::SysSample;
 use dynamic_island::text::Fonts;
 use dynamic_island::ui::{App, Frame, Phase};
@@ -318,6 +319,88 @@ fn tabs(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32
     save("17_music_back", app);
 }
 
+fn mix(name: &str, vol: f32, muted: bool, active: bool) -> MixItem {
+    MixItem { name: name.into(), vol, muted, active, system: false }
+}
+
+/// The tab "Звук": rows that pop in one after another, sliders, the muted look, the bubble of the master slider, scrolling, an empty list.
+fn sound(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32, Option<(i32, i32)>)) {
+    let tab = app.tab_point(4);
+    app.pointer_down(tab.0, tab.1);
+    app.pointer_up(tab.0, tab.1);
+    assert_eq!(app.tab(), 4);
+    assert!(app.sound_wanted());
+    run(app, 0.15, Some(tab));
+    save("18_snd_open", app);
+    app.set_volume(0.42, false);
+    let sys = MixItem { name: String::new(), vol: 1.0, muted: false, active: false, system: true };
+    let list = vec![mix("chrome", 0.62, false, true), mix("Spotify", 0.35, false, true), mix("discord", 0.8, true, false), mix("vlc", 0.15, false, false), mix("telegram", 1.0, false, false), mix("notepad", 0.5, false, false), sys];
+    app.set_mix(list.clone());
+    for (k, t) in [0.05f32, 0.12, 0.2].iter().enumerate() {
+        run(app, *t, Some(tab));
+        save(&format!("18_snd_rows_{}", k + 1), app);
+    }
+    run(app, 1.0, Some(tab));
+    save("18_snd_full", app);
+    // the cost of a frame that draws the tab again (the volume of Windows changes every frame)
+    let t = std::time::Instant::now();
+    for i in 0..30 {
+        app.set_volume(0.42 + 0.005 * (i % 2) as f32 + 0.01 * ((i / 2) as f32), false);
+        app.tick(1.0 / 60.0, Some(tab));
+        let _ = app.render();
+    }
+    eprintln!("sound tab: {:.2} ms per frame (list drawn again every frame)", t.elapsed().as_secs_f32() * 1000.0 / 30.0);
+    app.set_volume(0.42, false);
+    run(app, 0.3, Some(tab));
+    // the pointer over a slider: the bar thickens, the knob pops in
+    let hov = app.section_point(app.sound().row_slider_at(1, 0.35));
+    run(app, 0.4, Some(hov));
+    save("19_snd_hover", app);
+    // a drag of the slider of Windows: the bubble with the number
+    let m0 = app.section_point(SoundView::master_slider_at(0.42));
+    app.pointer_move(m0.0, m0.1);
+    app.pointer_down(m0.0, m0.1);
+    let m1 = app.section_point(SoundView::master_slider_at(0.7));
+    app.pointer_move(m1.0, m1.1);
+    run(app, 0.4, Some(m1));
+    save("19_snd_master_drag", app);
+    app.pointer_up(m1.0, m1.1);
+    // the mute button of Windows, the wheel over the list
+    let mm = app.section_point(SoundView::master_mute_at());
+    app.pointer_down(mm.0, mm.1);
+    app.pointer_up(mm.0, mm.1);
+    app.set_volume(0.7, true);
+    run(app, 0.5, Some(mm));
+    save("19_snd_master_muted", app);
+    app.pointer_down(mm.0, mm.1);
+    app.pointer_up(mm.0, mm.1);
+    app.set_volume(0.7, false);
+    let l = app.section_point((300.0, 250.0));
+    app.pointer_move(l.0, l.1);
+    app.wheel(-2.0);
+    run(app, 0.3, Some(l));
+    save("19_snd_scrolled", app);
+    app.wheel(5.0);
+    // a program quits (the row slides out), another one starts
+    let mut next = list.clone();
+    next.remove(1);
+    next.insert(0, mix("zoom", 0.9, false, true));
+    app.set_mix(next);
+    run(app, 0.1, Some(l));
+    save("19_snd_leaving", app);
+    run(app, 0.8, Some(l));
+    save("19_snd_changed", app);
+    // nothing plays
+    app.set_mix(vec![]);
+    run(app, 0.6, Some(l));
+    save("20_snd_empty", app);
+    // back to the music
+    let music = app.tab_point(0);
+    app.pointer_down(music.0, music.1);
+    app.pointer_up(music.0, music.1);
+    run(app, 0.8, Some(music));
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "preview_out".into());
     let scale: f32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
@@ -523,5 +606,8 @@ fn main() {
 
     // 8. the tabs: "Система" (placeholders, then the numbers), a tab that is not ready, and back to the music
     tabs(&mut app, &save, &run);
+
+    // 9. the tab "Звук"
+    sound(&mut app, &save, &run);
     eprintln!("done");
 }

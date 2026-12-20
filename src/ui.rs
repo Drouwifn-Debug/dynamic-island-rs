@@ -16,10 +16,12 @@ use crate::lyrview::LyrView;
 use crate::media::{Cmd, Cover, MediaState};
 use crate::pill::{self, Battery, Clock, Pill};
 use crate::spring::Spring;
+use crate::soundview::{Master, MixCmd, MixItem, SndEvent, SndHit, SoundView};
 use crate::sysview::{self, SysSample, SysView};
 use crate::text::Fonts;
 use crate::theme;
 use crate::tween::{Ease, Tween, Tween4};
+use crate::widgets::*;
 use tiny_skia::*;
 
 // ---- geometry in DIP (1 DIP = 1 pixel at 96 dpi) ----
@@ -35,6 +37,7 @@ const TABS: [&str; 10] = ["Музыка", "Дела", "Погода", "Сист�
 
 const TAB_MUSIC: usize = 0;
 const TAB_SYS: usize = 3;
+const TAB_SND: usize = 4;
 
 // Segoe UI as WPF lays it out: the line is 1.33 em high, the baseline 1.079 em below its top
 const ASC: f32 = 1.079;
@@ -59,7 +62,6 @@ const CTRL_TOP: f32 = TIME_TOP + 10.5 * LINE + 6.0;
 const VOL_TOP: f32 = CTRL_TOP + 62.0 + 10.0;
 
 /// (x, y, w, h) of a clickable thing
-type Rect4 = (f32, f32, f32, f32);
 const CLOSE_R: Rect4 = (618.0, 16.0, 26.0, 26.0);
 const PREV_R: Rect4 = (76.0, CTRL_TOP + 6.0, 50.0, 50.0);
 const PLAY_R: Rect4 = (138.0, CTRL_TOP, 62.0, 62.0);
@@ -86,10 +88,6 @@ fn inside(r: Rect4, x: f32, y: f32) -> bool {
     x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
 }
 
-fn white(a: f32) -> [u8; 4] {
-    [255, 255, 255, (a.clamp(0.0, 1.0) * 255.0).round() as u8]
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Hit {
     None,
@@ -104,6 +102,8 @@ pub enum Hit {
     Vol,
     Mute,
     Lyr,
+    /// something in the "Звук" tab
+    Snd(SndHit),
 }
 
 impl Hit {
@@ -178,14 +178,6 @@ pub struct RenderStats {
 
 // ---------------------------------------------------------------------------------------------- buttons and sliders
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// close, mute, "Текст"
-    Ico,
-    /// previous, play, next
-    Transport,
-    Tab,
-}
 
 fn kind_of(i: usize) -> Option<Kind> {
     match i {
@@ -196,136 +188,7 @@ fn kind_of(i: usize) -> Option<Kind> {
     }
 }
 
-/// The hover glow and the scale of a button: the four storyboards of its style (enter, leave, press, release).
-#[derive(Clone, Copy)]
-struct Btn {
-    hov: Tween,
-    sc: Tween,
-    over: bool,
-    pressed: bool,
-}
 
-impl Btn {
-    fn new() -> Btn {
-        Btn { hov: Tween::new(0.0), sc: Tween::new(1.0), over: false, pressed: false }
-    }
-
-    fn update(&mut self, kind: Kind, over: bool, pressed: bool) {
-        use Ease::*;
-        if pressed != self.pressed {
-            self.pressed = pressed;
-            if pressed {
-                match kind {
-                    Kind::Ico => {
-                        self.hov.go(0.26, 0.07, Linear);
-                        self.sc.go(0.95, 0.08, CubicOut);
-                    }
-                    Kind::Transport => {
-                        self.hov.go(0.24, 0.06, Linear);
-                        self.sc.go(0.86, 0.07, Linear);
-                    }
-                    Kind::Tab => self.sc.go(0.95, 0.08, CubicOut),
-                }
-            } else {
-                match kind {
-                    Kind::Ico => {
-                        self.hov.go(0.14, 0.20, Linear);
-                        self.sc.go(1.045, 0.34, BackOut(0.6));
-                    }
-                    Kind::Transport => {
-                        self.hov.go(0.12, 0.20, Linear);
-                        self.sc.go(1.06, 0.34, BackOut(0.7));
-                    }
-                    Kind::Tab => self.sc.go(1.04, 0.30, BackOut(0.6)),
-                }
-            }
-        }
-        if over != self.over {
-            self.over = over;
-            if over {
-                match kind {
-                    Kind::Ico => {
-                        self.hov.go(0.14, 0.16, Linear);
-                        self.sc.go(1.045, 0.20, CubicOut);
-                    }
-                    Kind::Transport => {
-                        self.hov.go(0.12, 0.15, Linear);
-                        self.sc.go(1.06, 0.15, Linear);
-                    }
-                    Kind::Tab => {
-                        self.hov.go(0.10, 0.16, Linear);
-                        self.sc.go(1.04, 0.20, CubicOut);
-                    }
-                }
-            } else {
-                match kind {
-                    Kind::Ico => {
-                        self.hov.go(0.0, 0.30, Linear);
-                        self.sc.go(1.0, 0.30, CubicOut);
-                    }
-                    Kind::Transport => {
-                        self.hov.go(0.0, 0.25, Linear);
-                        self.sc.go(1.0, 0.25, Linear);
-                    }
-                    Kind::Tab => {
-                        self.hov.go(0.0, 0.30, Linear);
-                        self.sc.go(1.0, 0.30, CubicOut);
-                    }
-                }
-            }
-        }
-    }
-
-    fn step(&mut self, dt: f32) -> bool {
-        let a = self.hov.step(dt);
-        let b = self.sc.step(dt);
-        a || b
-    }
-}
-
-/// A slider (progress / volume): the bar thickens, the knob pops in, the bubble shows.
-#[derive(Clone, Copy)]
-struct Slider {
-    th: Tween,
-    knob_a: Tween,
-    knob_s: Tween,
-    tip_a: Tween,
-    hover: bool,
-    drag: bool,
-}
-
-impl Slider {
-    fn new() -> Slider {
-        Slider { th: Tween::new(6.0), knob_a: Tween::new(0.0), knob_s: Tween::new(0.5), tip_a: Tween::new(0.0), hover: false, drag: false }
-    }
-
-    fn update(&mut self, hover: bool, drag: bool, preview: bool) {
-        use Ease::*;
-        if hover == self.hover && drag == self.drag {
-            return;
-        }
-        self.hover = hover;
-        self.drag = drag;
-        let on = hover || drag;
-        self.th.go(if on { 10.0 } else { 6.0 }, 0.17, CubicOut);
-        self.knob_a.go(if on { 1.0 } else { 0.0 }, 0.15, CubicOut);
-        let ks = if drag {
-            1.18
-        } else if on {
-            1.0
-        } else {
-            0.5
-        };
-        self.knob_s.go(ks, 0.20, if on { BackOut(0.6) } else { CubicOut });
-        let show = drag || (hover && preview);
-        self.tip_a.go(if show { 1.0 } else { 0.0 }, 0.13, CubicOut);
-    }
-
-    fn step(&mut self, dt: f32) -> bool {
-        let r = [self.th.step(dt), self.knob_a.step(dt), self.knob_s.step(dt), self.tip_a.step(dt)];
-        r.iter().any(|b| *b)
-    }
-}
 
 /// How far a skip arrow is pushed when it is clicked: 0 -> 7 px -> 0 in 110 + 110 ms (the arrow moves, then comes back).
 #[derive(Clone, Copy, Default)]
@@ -379,6 +242,8 @@ pub struct App {
     sec_dy: Tween,
     // the tab "Система"
     sys: SysView,
+    snd: SoundView,
+    mix_cmds: Vec<MixCmd>,
     sys_key: u64,
     /// the contents of a tab other than the music (and a key of what it looks like)
     tab_pix: Option<(u64, Pixmap)>,
@@ -549,6 +414,8 @@ impl App {
             sec_a: Tween::new(1.0),
             sec_dy: Tween::new(0.0),
             sys: SysView::new(),
+            snd: SoundView::new(),
+            mix_cmds: Vec::new(),
             sys_key: 0,
             tab_pix: None,
             lyrbtn: None,
@@ -682,14 +549,19 @@ impl App {
 
     /// The system volume (and whether it is muted). A change made elsewhere (keys, another program) shows the volume bar in the pill.
     pub fn set_volume(&mut self, v: f32, muted: bool) {
-        if self.down == Some(Hit::Vol) {
+        if self.down == Some(Hit::Vol) || self.snd.dragging_master() {
             return;
         }
         let v = v.clamp(0.0, 1.0);
         if (v - self.volume).abs() > 0.004 || muted != self.muted {
             let flash = self.volume_known && matches!(self.phase, Phase::Collapsed | Phase::Wait);
             self.volume = v;
-            self.vol_disp.set(v);
+            // a change made elsewhere (keys, another program): the slider of the open panel glides there
+            if self.volume_known && self.phase == Phase::Open {
+                self.vol_disp.go(v, 0.17, Ease::CubicOut);
+            } else {
+                self.vol_disp.set(v);
+            }
             self.muted = muted;
             self.pill.show_volume(v, muted, flash);
             self.dirty = true;
@@ -736,6 +608,71 @@ impl App {
             self.sys.receive(&s);
             self.dirty = true;
         }
+    }
+
+    /// The "Звук" tab is open: the platform has to list the programs that make sound (every 700 ms). It costs nothing otherwise.
+    pub fn sound_wanted(&self) -> bool {
+        self.tab == TAB_SND && matches!(self.phase, Phase::Opening | Phase::Open)
+    }
+
+    /// The list of programs that make sound (it is dropped if the tab is not open any more).
+    pub fn set_mix(&mut self, items: Vec<MixItem>) {
+        if self.sound_wanted() {
+            self.snd.receive(&items);
+            self.dirty = true;
+        }
+    }
+
+    /// What the user did with the sliders and mute buttons of the programs.
+    pub fn take_mix_commands(&mut self) -> Vec<MixCmd> {
+        std::mem::take(&mut self.mix_cmds)
+    }
+
+    /// The volume of Windows as the "Звук" tab shows it.
+    fn master(&self) -> Master {
+        Master { frac: self.vol_disp.v, vol: self.volume, muted: self.muted }
+    }
+
+    /// The pointer in the section of the tab (DIP).
+    fn snd_local(&self) -> Option<(f32, f32)> {
+        self.pointer.map(|p| {
+            let (x, y) = self.local(p);
+            (x - SEC.0, y - SEC.1)
+        })
+    }
+
+    /// The new volume of Windows, set by the user (a slider, the wheel): it is sent on, and a muted Windows is un-muted.
+    fn set_master(&mut self, v: f32, glide: bool) {
+        let v = v.clamp(0.0, 1.0);
+        if (v - self.volume).abs() > 0.0005 {
+            self.volume = v;
+            if glide {
+                self.vol_disp.go(v, 0.17, Ease::CubicOut);
+            } else {
+                self.vol_disp.set(v);
+            }
+            self.cmds.push(Cmd::Volume(v));
+        }
+        if self.muted && v > 0.0 {
+            self.cmds.push(Cmd::ToggleMute);
+            self.muted = false;
+        }
+        self.dirty = true;
+    }
+
+    /// What the "Звук" tab wants done.
+    fn apply_snd(&mut self) {
+        for e in self.snd.take_events() {
+            match e {
+                SndEvent::Master(v, glide) => self.set_master(v, glide),
+                SndEvent::ToggleMute => {
+                    self.cmds.push(Cmd::ToggleMute);
+                    self.muted = !self.muted;
+                }
+                SndEvent::Mix(c) => self.mix_cmds.push(c),
+            }
+        }
+        self.dirty = true;
     }
 
     pub fn set_clock(&mut self, c: Clock) {
@@ -786,6 +723,18 @@ impl App {
         let (cx, top) = self.anchor();
         let (tx, tw) = self.tabs[i];
         ((cx - PANEL_W * s / 2.0 + (tx + tw / 2.0) * s).round() as i32, (top + (TAB_Y + TAB_H / 2.0) * s).round() as i32)
+    }
+
+    /// A point of the section of a tab (DIP from its top left corner) on the screen (physical pixels), for tests and the preview.
+    pub fn section_point(&self, p: (f32, f32)) -> (i32, i32) {
+        let s = self.scale;
+        let (cx, top) = self.anchor();
+        ((cx - PANEL_W * s / 2.0 + (SEC.0 + p.0) * s).round() as i32, (top + (SEC.1 + p.1) * s).round() as i32)
+    }
+
+    /// The tab "Звук" as the island knows it (for tests and the preview).
+    pub fn sound(&self) -> &SoundView {
+        &self.snd
     }
 
     /// Which tab is open (0 = "Музыка").
@@ -872,6 +821,12 @@ impl App {
         match self.down {
             Some(Hit::Prog) => self.drag_progress(),
             Some(Hit::Vol) => self.drag_volume(),
+            Some(Hit::Snd(_)) if self.snd.dragging() => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.snd.drag_to(x);
+                    self.apply_snd();
+                }
+            }
             _ => {}
         }
     }
@@ -888,6 +843,12 @@ impl App {
         match h {
             Hit::Prog if self.media.active => self.drag_progress(),
             Hit::Vol => self.drag_volume(),
+            Hit::Snd(sh) => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.snd.press(sh, x);
+                    self.apply_snd();
+                }
+            }
             _ => {}
         }
         self.dirty = true;
@@ -898,6 +859,7 @@ impl App {
         let h = self.hit();
         let d = self.down.take();
         self.dirty = true;
+        self.snd.release();
         if let Some(f) = self.drag_frac.take() {
             if self.media.duration_ms > 0 {
                 let ms = (f * self.media.duration_ms as f32) as u64;
@@ -936,6 +898,10 @@ impl App {
             }
             Hit::Lyr => self.toggle_lyrics(),
             Hit::Tab(i) => self.set_tab(i),
+            Hit::Snd(sh) => {
+                self.snd.click(sh);
+                self.apply_snd();
+            }
             _ => {}
         }
     }
@@ -945,6 +911,15 @@ impl App {
         let h = self.hit();
         if h == Hit::None {
             return;
+        }
+        // the "Звук" tab: over a slider the wheel moves it, over the list it scrolls
+        if self.tab == TAB_SND && self.phase == Phase::Open {
+            if let Some((x, y)) = self.snd_local() {
+                if self.snd.wheel(x, y, notches, self.volume) {
+                    self.apply_snd();
+                    return;
+                }
+            }
         }
         // over the text the wheel scrolls the lyrics
         if h == Hit::Panel && self.tab == TAB_MUSIC && self.lyr_on && self.phase == Phase::Open && self.lyr.has_text() {
@@ -1148,6 +1123,10 @@ impl App {
             self.down = None;
             self.drag_frac = None;
         }
+        if prev == TAB_SND {
+            self.down = None;
+            self.snd.leave();
+        }
         self.tab_pix = None;
         self.dirty = true;
     }
@@ -1209,6 +1188,7 @@ impl App {
         self.player = None;
         self.card = None;
         self.tab_pix = None;
+        self.snd.leave();
         self.lyrbtn = None;
         self.cache = None;
         self.pill_hover = false;
@@ -1319,6 +1299,11 @@ impl App {
                 }
                 // the rest belongs to the music tab
                 if self.tab != TAB_MUSIC {
+                    if self.tab == TAB_SND {
+                        if let Some(h) = self.snd.hit_test(x - SEC.0, y - SEC.1) {
+                            return Hit::Snd(h);
+                        }
+                    }
                     return Hit::Panel;
                 }
                 if inside(self.pr(PLAY_R), x, y) {
@@ -1360,11 +1345,7 @@ impl App {
             let v = ((x - r.0) / r.2).clamp(0.0, 1.0);
             // snap to whole percents so the player is not flooded
             let v = (v * 100.0).round() / 100.0;
-            if (v - self.volume).abs() > 0.001 {
-                self.volume = v;
-                self.vol_disp.set(v);
-                self.cmds.push(Cmd::Volume(v));
-            }
+            self.set_master(v, false);
         }
     }
 
@@ -1453,6 +1434,13 @@ impl App {
             }
         }
         busy |= self.lyr.tick(dt, self.position_ms() / 1000.0, showing);
+
+        // the tab "Звук": rows pop in, sliders thicken (the picture is drawn again when its key changes)
+        if self.sound_wanted() {
+            let hover = if let Hit::Snd(h) = hit { Some(h) } else { None };
+            let down = if let Some(Hit::Snd(h)) = self.down { Some(h) } else { None };
+            busy |= self.snd.step(dt, hover, down);
+        }
 
         // the tab "Система": its charts glide and its placeholders shimmer (the picture is drawn again only when it changed)
         let sys_live = self.sys_wanted();
@@ -1710,6 +1698,9 @@ impl App {
         if self.tab == TAB_SYS {
             self.sys.key().hash(&mut h);
         }
+        if self.tab == TAB_SND {
+            self.snd.key(self.master()).hash(&mut h);
+        }
         h.finish()
     }
 
@@ -1790,7 +1781,14 @@ impl App {
         }
         let t_panel = std::time::Instant::now();
         let s = self.scale;
-        let p = if self.tab == TAB_SYS { self.sys.draw(&mut self.fonts, s) } else { self.draw_soon(s) };
+        let p = match self.tab {
+            TAB_SYS => self.sys.draw(&mut self.fonts, s),
+            TAB_SND => {
+                let m = self.master();
+                self.snd.draw(&mut self.fonts, s, m)
+            }
+            _ => self.draw_soon(s),
+        };
         self.tab_pix = Some((key, p));
         self.stats.panel_builds += 1;
         self.stats.panel_ms += t_panel.elapsed().as_secs_f32() * 1000.0;
@@ -2024,7 +2022,7 @@ impl App {
         // ---- progress
         let frac = self.frac();
         let pos = if self.drag_frac.is_some() { frac * m.duration_ms as f32 } else { self.position_ms() };
-        draw_slider(pm, &mut self.fonts, s, sh(PROG_R), frac, self.sl[0], self.tip[0], &if m.duration_ms > 0 { fmt_time(self.tip[0].1 * m.duration_ms as f32) } else { "–:––".to_string() });
+        draw_slider(pm, &mut self.fonts, s, sh(PROG_R), frac, self.sl[0], self.tip[0], &if m.duration_ms > 0 { fmt_time(self.tip[0].1 * m.duration_ms as f32) } else { "–:––".to_string() }, 1.0);
         let left = fmt_time(pos);
         let right = if m.duration_ms > 0 { format!("-{}", fmt_time(m.duration_ms as f32 - pos)) } else { "-0:00".to_string() };
         let tb = y(TIME_TOP + ASC * 10.5);
@@ -2066,7 +2064,7 @@ impl App {
             let f = 15.0 / 24.0 * k * s;
             icon_speaker24(pm, x(c0) - 12.0 * f, y(c1) - 12.0 * f, f, self.muted, white(0.9), white(0.9), [255, 69, 58, 255]);
             let shown = if self.muted { 0.0 } else { self.vol_disp.v };
-            draw_slider(pm, &mut self.fonts, s, sh(VOL_R), shown, self.sl[1], self.tip[1], &format!("{}%", (self.tip[1].1 * 100.0).round() as i32));
+            draw_slider(pm, &mut self.fonts, s, sh(VOL_R), shown, self.sl[1], self.tip[1], &format!("{}%", (self.tip[1].1 * 100.0).round() as i32), 1.0);
             let pct = format!("{}%", (self.vol_disp.v * 100.0).round() as i32);
             self.fonts.draw_right(pm, &pct, x(PL_X + PL_W), y(VOL_TOP + 14.0 + 11.0 * LINE / -2.0 + ASC * 11.0), 11.0 * s, white(0.627), false);
         }
@@ -2074,58 +2072,3 @@ impl App {
     }
 }
 
-/// The plate of an icon button (close, mute, "Текст"): the rounded background, the white hover glow over it, both scaled
-/// around the middle of the button. `bg` = opacity of the background.
-fn icon_button(pm: &mut Pixmap, s: f32, r: Rect4, b: Btn, bg: f32, radius: f32) {
-    let k = b.sc.v;
-    let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
-    let (w, h) = (r.2 * k, r.3 * k);
-    let path = match rrect((cx - w / 2.0) * s, (cy - h / 2.0) * s, w * s, h * s, radius * k * s) {
-        Some(p) => p,
-        None => return,
-    };
-    if bg > 0.0 {
-        fill(pm, &path, white(bg), None);
-    }
-    if b.hov.v > 0.003 {
-        fill(pm, &path, white(b.hov.v), None);
-    }
-}
-
-/// A slider of the old island: a rounded track and fill that thicken (6 -> 10 px), a white knob and a bubble with the value.
-#[allow(clippy::too_many_arguments)]
-fn draw_slider(pm: &mut Pixmap, fonts: &mut Fonts, s: f32, r: Rect4, frac: f32, sl: Slider, tip: (f32, f32), tip_text: &str) {
-    let (x, w) = (r.0, r.2);
-    let cy = r.1 + r.3 / 2.0;
-    let th = sl.th.v;
-    if let Some(p) = rrect(x * s, (cy - th / 2.0) * s, w * s, th * s, 5.0 * s) {
-        fill(pm, &p, white(0.2), None);
-    }
-    let fw = w * frac.clamp(0.0, 1.0);
-    if fw > 0.3 {
-        if let Some(p) = rrect(x * s, (cy - th / 2.0) * s, fw * s, th * s, 5.0 * s) {
-            fill(pm, &p, [242, 242, 242, 255], None);
-        }
-    }
-    if sl.knob_a.v > 0.01 {
-        let kx = x + (fw - 7.0).clamp(0.0, w - 14.0) + 7.0;
-        let kr = 7.0 * sl.knob_s.v * s;
-        let a = sl.knob_a.v;
-        // the soft shadow of the knob: 5 px blur, 1 px down
-        for (grow, al) in [(2.6f32, 0.05f32), (1.7, 0.07), (0.8, 0.09)] {
-            circle(pm, kx * s + 0.7 * s, cy * s + 0.9 * s, kr + grow * s, [0, 0, 0, (al * a * 255.0) as u8]);
-        }
-        circle(pm, kx * s, cy * s, kr, white(a));
-    }
-    if sl.tip_a.v > 0.01 {
-        let a = sl.tip_a.v;
-        let (bx, by) = ((x + tip.0) * s, (r.1 - 27.0) * s);
-        if let Some(p) = rrect(bx, by, 50.0 * s, 22.0 * s, 9.0 * s) {
-            fill(pm, &p, [28, 28, 34, (0.933 * a * 255.0) as u8], None);
-        }
-        if let Some(p) = rrect(bx + 0.5 * s, by + 0.5 * s, 49.0 * s, 21.0 * s, 8.5 * s) {
-            stroke(pm, &p, white(0.18 * a), 1.0 * s, false, None);
-        }
-        fonts.draw_center(pm, tip_text, bx + 25.0 * s, by + (11.0 - 11.0 * LINE / 2.0 + ASC * 11.0) * s, 11.0 * s, white(a), true);
-    }
-}

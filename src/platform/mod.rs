@@ -2,6 +2,7 @@
 
 use dynamic_island::lyrics::LyrResult;
 use dynamic_island::media::{Cover, MediaState};
+use dynamic_island::soundview::MixItem;
 use dynamic_island::sysview::SysSample;
 
 /// What the media thread tells the interface.
@@ -14,6 +15,8 @@ pub enum MediaMsg {
     Lyrics(LyrResult),
     /// the load of the system (only while the tab "Система" is open)
     Sys(SysSample),
+    /// the programs that make sound (only while the tab "Звук" is open)
+    Mix(Vec<MixItem>),
 }
 
 /// A tiny log file (%LOCALAPPDATA%\\DynamicIslandRs\\log.txt): the program has no console, so this is how errors can be seen.
@@ -55,6 +58,8 @@ pub fn save_setting(name: &str, value: &str) {
     let _ = std::fs::write(&path, out.join("\n") + "\n");
 }
 
+#[cfg(any(windows, fakewin))]
+mod mixer;
 #[cfg(any(windows, fakewin))]
 mod net;
 #[cfg(any(windows, fakewin))]
