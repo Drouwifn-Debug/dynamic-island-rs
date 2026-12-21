@@ -611,6 +611,134 @@ fn clip(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32
     run(app, 0.8, Some(music));
 }
 
+/// A made-up favicon: a coloured disc with a light letter-like bar, on a see-through square.
+fn fake_icon(c: [u8; 3]) -> (u32, u32, Vec<u8>) {
+    let n = 64u32;
+    let mut v = vec![0u8; (n * n * 4) as usize];
+    for y in 0..n {
+        for x in 0..n {
+            let (dx, dy) = (x as f32 - 31.5, y as f32 - 31.5);
+            let d = (dx * dx + dy * dy).sqrt();
+            let i = ((y * n + x) * 4) as usize;
+            if d < 30.0 {
+                let bar = dx.abs() < 5.0 && dy.abs() < 16.0;
+                let px = if bar { [255, 255, 255, 255] } else { [c[0], c[1], c[2], 255] };
+                v[i..i + 4].copy_from_slice(&px);
+            }
+        }
+    }
+    (n, n, v)
+}
+
+fn sites(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32, Option<(i32, i32)>)) {
+    use dynamic_island::field::{Key, Mods};
+    use dynamic_island::sitesview::SitesHit;
+    let click = |app: &mut App, p: (i32, i32)| {
+        app.pointer_move(p.0, p.1);
+        app.pointer_down(p.0, p.1);
+        app.pointer_up(p.0, p.1);
+    };
+    let tab = app.tab_point(6);
+    click(app, tab);
+    assert_eq!(app.tab(), 6);
+    run(app, 0.1, Some(tab));
+    save("40_sites_open", app);
+    run(app, 0.2, Some(tab));
+    save("40_sites_pop", app);
+    run(app, 1.0, Some(tab));
+    save("40_sites_letters", app);
+    // pictures arrive for two of the four
+    app.set_icon("www.youtube.com", Some(fake_icon([255, 0, 0])));
+    app.set_icon("github.com", Some(fake_icon([36, 41, 47])));
+    run(app, 0.1, Some(tab));
+    save("41_sites_icon_fade", app);
+    run(app, 0.6, Some(tab));
+    save("41_sites_icons", app);
+    // the pointer over a tile, and the button down on it
+    let t = app.section_point(app.sites().tile_point(2));
+    app.pointer_move(t.0, t.1);
+    run(app, 0.5, Some(t));
+    save("42_sites_hover", app);
+    app.pointer_down(t.0, t.1);
+    run(app, 0.15, Some(t));
+    save("42_sites_pressed", app);
+    // let go away from the tile: nothing opens
+    let away = app.section_point((300.0, 300.0));
+    app.pointer_move(away.0, away.1);
+    app.pointer_up(away.0, away.1);
+    let _ = app.take_open_url();
+    run(app, 0.4, Some(away));
+    // the edit mode
+    let e = app.section_point(app.sites().edit_point());
+    app.pointer_move(e.0, e.1);
+    run(app, 0.3, Some(e));
+    save("43_sites_hover_edit_button", app);
+    click(app, e);
+    run(app, 0.12, Some(e));
+    save("43_sites_edit_in", app);
+    run(app, 0.6, Some(e));
+    save("43_sites_edit", app);
+    let b = app.section_point(app.sites().badge_point(1));
+    app.pointer_move(b.0, b.1);
+    run(app, 0.4, Some(b));
+    save("43_sites_hover_badge", app);
+    click(app, e);
+    run(app, 0.6, Some(e));
+    // the dialog
+    let a = app.section_point(app.sites().add_point());
+    app.pointer_move(a.0, a.1);
+    run(app, 0.4, Some(a));
+    save("44_sites_hover_add", app);
+    click(app, a);
+    run(app, 0.1, Some(a));
+    save("44_dialog_in", app);
+    run(app, 0.5, Some(a));
+    save("44_dialog_empty", app);
+    app.text_input("плохой адрес");
+    app.key_down(Key::Enter, Mods::default());
+    run(app, 0.08, Some(a));
+    save("45_dialog_error_shake", app);
+    run(app, 0.6, Some(a));
+    save("45_dialog_error", app);
+    let ok = app.section_point(app.sites().dialog_point(SitesHit::Ok));
+    app.pointer_move(ok.0, ok.1);
+    run(app, 0.4, Some(ok));
+    save("45_dialog_hover_ok", app);
+    let pb = app.section_point(app.sites().dialog_point(SitesHit::Paste));
+    app.pointer_move(pb.0, pb.1);
+    run(app, 0.4, Some(pb));
+    save("45_dialog_hover_paste", app);
+    app.key_down(Key::SelectAll, Mods::default());
+    app.text_input("www.wikipedia.org/wiki/Rust");
+    app.key_down(Key::Tab, Mods::default());
+    app.text_input("Википедия");
+    run(app, 0.4, Some(pb));
+    save("46_dialog_typed", app);
+    app.key_down(Key::Enter, Mods::default());
+    run(app, 0.1, Some(pb));
+    save("46_dialog_out", app);
+    run(app, 0.6, Some(pb));
+    save("46_sites_added", app);
+    // a full list: 14 sites and no tile "Добавить"
+    let many: String = (1..=14).map(|i| format!("Сайт номер {}\thttps://site{}.example.org/\n", i, i)).collect();
+    app.load_sites(Some(&many));
+    let m = app.tab_point(0);
+    click(app, m);
+    run(app, 0.8, Some(m));
+    click(app, tab);
+    run(app, 1.5, Some(tab));
+    save("47_sites_full", app);
+    // and an empty one: only the tile "Добавить"
+    app.load_sites(Some(""));
+    click(app, m);
+    run(app, 0.8, Some(m));
+    click(app, tab);
+    run(app, 1.0, Some(tab));
+    save("47_sites_empty", app);
+    click(app, m);
+    run(app, 0.8, Some(m));
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "preview_out".into());
     let scale: f32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
@@ -821,5 +949,6 @@ fn main() {
     sound(&mut app, &save, &run);
     todo(&mut app, &save, &run);
     clip(&mut app, &save, &run);
+    sites(&mut app, &save, &run);
     eprintln!("done");
 }

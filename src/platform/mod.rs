@@ -17,6 +17,8 @@ pub enum MediaMsg {
     Sys(SysSample),
     /// the programs that make sound (only while the tab "Звук" is open)
     Mix(Vec<MixItem>),
+    /// the small picture of a site for the tab "Сайты": the host, and width, height and RGBA (None = the internet did not give one)
+    Favicon(String, Option<(u32, u32, Vec<u8>)>),
 }
 
 /// A tiny log file (%LOCALAPPDATA%\\DynamicIslandRs\\log.txt): the program has no console, so this is how errors can be seen.
@@ -67,6 +69,12 @@ fn data_path(name: &str) -> Option<std::path::PathBuf> {
 #[cfg_attr(not(any(windows, fakewin)), allow(dead_code))]
 pub fn load_file(name: &str) -> String {
     data_path(name).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
+}
+
+/// The text of a file, `None` if there is no such file (yet).
+#[cfg_attr(not(any(windows, fakewin)), allow(dead_code))]
+pub fn load_file_opt(name: &str) -> Option<String> {
+    data_path(name).and_then(|p| std::fs::read_to_string(p).ok())
 }
 
 /// Writes the file (first to a neighbour, then renamed, so that a crash never leaves half a file).

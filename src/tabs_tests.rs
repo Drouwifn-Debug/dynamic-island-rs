@@ -342,6 +342,111 @@ fn the_clipboard_tab_copies_pins_searches_and_asks_for_the_keyboard_only_while_t
 }
 
 #[test]
+fn the_sites_tab_opens_sites_edits_the_list_and_asks_for_the_keyboard_only_with_its_dialog() {
+    use crate::field::{Key, Mods};
+    use crate::sitesview::SitesHit;
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let pill = (960, 24);
+    app.load_sites(Some("Почта\thttps://mail.example.org/\nНовости\thttps://news.example.org/\n"));
+    assert_eq!(app.take_sites_save(), None, "loading is not a change");
+    run(&mut app, 0.3, pill);
+    click(&mut app, pill);
+    app.backdrop_failed();
+    run(&mut app, 1.0, pill);
+
+    let p = app.tab_point(6);
+    click(&mut app, p);
+    assert_eq!(app.tab(), 6);
+    run(&mut app, 0.8, p);
+    // the pictures of the sites are asked for
+    let mut hosts = app.take_icon_requests();
+    hosts.sort();
+    assert_eq!(hosts, vec!["mail.example.org".to_string(), "news.example.org".to_string()]);
+    assert!(!app.keyboard_wanted(), "looking at the tab does not take the keyboard");
+    app.set_icon("mail.example.org", Some((2, 2, vec![255; 16])));
+    app.set_icon("news.example.org", None);
+
+    // the edit mode: a click on a tile opens nothing, the "−" takes the tile away
+    let e = app.section_point(app.sites().edit_point());
+    click(&mut app, e);
+    run(&mut app, 0.5, e);
+    let t = app.section_point(app.sites().tile_point(0));
+    click(&mut app, t);
+    assert_eq!(app.take_open_url(), None);
+    let d = app.section_point(app.sites().badge_point(1));
+    click(&mut app, d);
+    run(&mut app, 0.3, d);
+    assert_eq!(app.sites().sites().len(), 1);
+    assert_eq!(app.take_sites_save().unwrap(), "Почта\thttps://mail.example.org/\n");
+    click(&mut app, e);
+
+    // the dialog: it takes the keyboard, and everything outside of it only closes it
+    let a = app.section_point(app.sites().add_point());
+    click(&mut app, a);
+    assert!(app.keyboard_wanted());
+    app.text_input("плохой адрес");
+    app.key_down(Key::Enter, Mods::default());
+    assert!(app.sites().error().is_some());
+    assert_eq!(app.take_sites_save(), None);
+    let music = app.tab_point(0);
+    click(&mut app, music);
+    assert_eq!(app.tab(), 6, "the tabs are under the dim");
+    assert!(!app.keyboard_wanted());
+    run(&mut app, 0.4, music);
+
+    // a good address: the site is added, the file written, the picture asked for, the keyboard let go
+    click(&mut app, a);
+    assert!(app.keyboard_wanted());
+    app.text_input("Example.net/path");
+    app.key_down(Key::Tab, Mods::default());
+    app.text_input("Мой сайт");
+    app.key_down(Key::Enter, Mods::default());
+    assert!(!app.keyboard_wanted());
+    assert_eq!(app.take_sites_save().unwrap(), "Почта\thttps://mail.example.org/\nМой сайт\thttps://example.net/path\n");
+    assert_eq!(app.take_icon_requests(), vec!["example.net".to_string()]);
+    run(&mut app, 0.5, a);
+
+    // "Из буфера": the island asks the platform for the clipboard and puts the first word into the box
+    let a = app.section_point(app.sites().add_point());
+    click(&mut app, a);
+    let pb = app.section_point(app.sites().dialog_point(SitesHit::Paste));
+    click(&mut app, pb);
+    assert!(app.take_paste_request());
+    app.paste_text(Some("https://example.org/x  хвост"));
+    assert_eq!(app.sites().url_text(), "https://example.org/x");
+    // Ctrl+C in the box goes to the clipboard
+    app.key_down(Key::SelectAll, Mods::default());
+    app.key_down(Key::Copy, Mods::default());
+    assert_eq!(app.take_clipboard().as_deref(), Some("https://example.org/x"));
+    // another program took the keyboard: the box calms down, the dialog stays; Esc closes it
+    app.keyboard_lost();
+    assert!(app.sites().modal());
+    app.key_down(Key::Escape, Mods::default());
+    assert!(!app.sites().modal());
+
+    // a click on a site opens it in the browser and closes the island
+    run(&mut app, 0.5, a);
+    let t = app.section_point(app.sites().tile_point(1));
+    click(&mut app, t);
+    assert_eq!(app.take_open_url().as_deref(), Some("https://example.net/path"));
+    run(&mut app, 0.6, t);
+    assert_eq!(app.phase(), Phase::Collapsed);
+    // the dialog is not left open behind the island
+    click(&mut app, pill);
+    app.backdrop_failed();
+    run(&mut app, 1.0, pill);
+    assert_eq!(app.tab(), 6);
+    assert!(!app.sites().modal() && !app.keyboard_wanted() && !app.sites().in_edit_mode());
+    let a = app.section_point(app.sites().add_point());
+    click(&mut app, a);
+    assert!(app.keyboard_wanted());
+    app.collapse();
+    assert!(!app.keyboard_wanted());
+}
+
+#[test]
 fn reminders_come_five_minutes_before_and_at_the_start() {
     use crate::calendar::{stamp, to_text, Now};
     let Some(f) = fonts() else { return };

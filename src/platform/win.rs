@@ -112,6 +112,7 @@ struct State {
     tx_cmd: Sender<Cmd>,
     tx_mix: Sender<MixCmd>,
     tx_lyr: Sender<LyrRequest>,
+    tx_icon: Sender<String>,
     dib: Dib,
     last: Instant,
     timer_ms: u32,
@@ -231,6 +232,20 @@ unsafe fn after(st: &mut State) {
     }
     if let Some(p) = st.app.take_pins_save() {
         super::save_file("pins.txt", &p);
+    }
+    // the tab "Сайты": the list file, the site to open, the pictures of the sites, the button "Из буфера"
+    if let Some(t) = st.app.take_sites_save() {
+        super::save_file("sites.txt", &t);
+    }
+    if let Some(u) = st.app.take_open_url() {
+        open_url(&u);
+    }
+    for h in st.app.take_icon_requests() {
+        let _ = st.tx_icon.send(h);
+    }
+    if st.app.take_paste_request() {
+        let t = clipboard_get(st.hwnd, 10_000);
+        st.app.paste_text(t.as_deref());
     }
     if let Some(text) = st.app.take_clipboard() {
         clipboard_set(st.hwnd, &text);
@@ -459,6 +474,17 @@ unsafe fn read_clip(st: &mut State) {
     }
 }
 
+/// A site was clicked: the browser of the user opens it (only http and https addresses get here).
+unsafe fn open_url(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    let r = ShellExecuteW(null_mut(), w("open").as_ptr(), w(url).as_ptr(), null(), null(), SW_SHOWNORMAL);
+    if (r as isize) <= 32 {
+        log(&format!("open site: ShellExecute failed ({}) for {}", r as isize, url));
+    }
+}
+
 unsafe fn clipboard_set(hwnd: HWND, text: &str) {
     let data: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = data.len() * 2;
@@ -498,6 +524,7 @@ fn key_down(st: &mut State, vk: u32) -> bool {
         VK_END => Key::End,
         VK_RETURN => Key::Enter,
         VK_ESCAPE => Key::Escape,
+        VK_TAB => Key::Tab,
         0x41 if ctrl => Key::SelectAll,
         0x43 if ctrl => Key::Copy,
         0x58 if ctrl => Key::Cut,
@@ -522,6 +549,7 @@ unsafe fn drain_media(st: &mut State) {
             MediaMsg::Lyrics(r) => st.app.set_lyrics(r),
             MediaMsg::Sys(r) => st.app.set_sys(r),
             MediaMsg::Mix(r) => st.app.set_mix(r),
+            MediaMsg::Favicon(h, img) => st.app.set_icon(&h, img),
         }
     }
 }
@@ -919,7 +947,9 @@ pub fn run() {
         let (tx_cmd, rx_cmd) = channel::<Cmd>();
         let (tx_mix, rx_mix) = channel::<MixCmd>();
         let (tx_lyr, rx_lyr) = channel::<LyrRequest>();
+        let (tx_icon, rx_icon) = channel::<String>();
         net::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_lyr);
+        net::spawn_icons(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_icon);
         sys::spawn(hwnd as isize, WM_MEDIA, tx_media.clone());
         mixer::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_mix);
         winrt::spawn(hwnd as isize, WM_MEDIA, tx_media, rx_cmd);
@@ -950,9 +980,10 @@ pub fn run() {
         let mut app = App::new(fonts, scale, screen);
         app.load_todo(&super::load_file("todos.txt"), &super::load_file("events.txt"));
         app.load_pins(&super::load_file("pins.txt"));
+        app.load_sites(super::load_file_opt("sites.txt").as_deref());
         app.set_lyrics_on(super::load_setting("lyrics").map(|v| v != "0").unwrap_or(true));
         ST.with(|c| {
-            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
         });
         tray_add(hwnd);
         log(&format!("started: dpi scale {}, screen {}x{}", scale, screen.2, screen.3));

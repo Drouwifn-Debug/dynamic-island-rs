@@ -24,6 +24,8 @@ pub(crate) enum Kind {
     Tab,
     /// a wide card that can be clicked (a row of the clipboard history: the `ClipCard` style)
     Row,
+    /// a tile of a site (the `SiteTile` style): it swells with a little overshoot and sinks when pressed
+    Tile,
 }
 
 /// The hover glow and the scale of a button: the four storyboards of its style (enter, leave, press, release).
@@ -59,6 +61,10 @@ impl Btn {
                         self.hov.go(0.22, 0.07, Linear);
                         self.sc.go(0.985, 0.08, CubicOut);
                     }
+                    Kind::Tile => {
+                        self.hov.go(0.22, 0.07, Linear);
+                        self.sc.go(0.94, 0.08, CubicOut);
+                    }
                 }
             } else {
                 match kind {
@@ -74,6 +80,10 @@ impl Btn {
                     Kind::Row => {
                         self.hov.go(0.11, 0.20, Linear);
                         self.sc.go(1.012, 0.30, BackOut(0.6));
+                    }
+                    Kind::Tile => {
+                        self.hov.go(0.11, 0.20, Linear);
+                        self.sc.go(1.05, 0.30, BackOut(0.6));
                     }
                 }
             }
@@ -98,6 +108,10 @@ impl Btn {
                         self.hov.go(0.11, 0.16, Linear);
                         self.sc.go(1.012, 0.20, CubicOut);
                     }
+                    Kind::Tile => {
+                        self.hov.go(0.11, 0.18, Linear);
+                        self.sc.go(1.05, 0.34, BackOut(0.6));
+                    }
                 }
             } else {
                 match kind {
@@ -109,7 +123,7 @@ impl Btn {
                         self.hov.go(0.0, 0.25, Linear);
                         self.sc.go(1.0, 0.25, Linear);
                     }
-                    Kind::Tab | Kind::Row => {
+                    Kind::Tab | Kind::Row | Kind::Tile => {
                         self.hov.go(0.0, 0.30, Linear);
                         self.sc.go(1.0, 0.30, CubicOut);
                     }

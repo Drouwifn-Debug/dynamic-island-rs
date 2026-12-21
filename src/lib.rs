@@ -10,6 +10,7 @@ pub mod lyrics;
 pub mod lyrview;
 pub mod media;
 pub mod pill;
+pub mod sitesview;
 pub mod soundview;
 pub mod spring;
 pub mod sysview;

@@ -27,6 +27,8 @@ pub enum Key {
     End,
     Enter,
     Escape,
+    /// the field does nothing with it: the owner moves the keyboard to the next box
+    Tab,
     SelectAll,
     Copy,
     Cut,
@@ -266,6 +268,7 @@ impl Field {
                 }
             }
             Key::Enter => self.out.push(FieldOut::Submit),
+            Key::Tab => {}
             // Esc clears the box first, then lets go of the keyboard
             Key::Escape => {
                 if self.chars.is_empty() {

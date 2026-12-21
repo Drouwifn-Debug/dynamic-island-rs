@@ -24,6 +24,7 @@ use crate::text::Fonts;
 use crate::theme;
 use crate::todoview::{TodoEvent, TodoHit, TodoView};
 use crate::clipview::{ClipEvent, ClipHit, ClipView};
+use crate::sitesview::{CardPic, SitesEvent, SitesHit, SitesView};
 use crate::tween::{Ease, Tween, Tween4};
 use crate::widgets::*;
 use tiny_skia::*;
@@ -44,6 +45,7 @@ const TAB_TODO: usize = 1;
 const TAB_SYS: usize = 3;
 const TAB_SND: usize = 4;
 const TAB_CLIP: usize = 5;
+const TAB_SITES: usize = 6;
 
 // Segoe UI as WPF lays it out: the line is 1.33 em high, the baseline 1.079 em below its top
 const ASC: f32 = 1.079;
@@ -114,6 +116,8 @@ pub enum Hit {
     Todo(TodoHit),
     /// something in the "Буфер" tab
     Clip(ClipHit),
+    /// something in the "Сайты" tab (or in its dialog)
+    Sites(SitesHit),
 }
 
 impl Hit {
@@ -262,6 +266,15 @@ pub struct App {
     /// the tab "Буфер": the history of the clipboard and the pinned texts (the file of pins has to be written)
     clip: ClipView,
     pins_save: bool,
+    /// the tab "Сайты": the list (the file has to be written), an address to open, pictures to fetch, the clipboard to read
+    sites: SitesView,
+    sites_save: bool,
+    open_out: Option<String>,
+    icon_req: Vec<String>,
+    paste_req: bool,
+    /// the dim behind the dialog "Новый сайт" (for a scale) and its card (for a look)
+    dim: Option<(u32, Pixmap)>,
+    dlg_card: Option<(u64, CardPic)>,
     sys_key: u64,
     /// the contents of a tab other than the music (and a key of what it looks like)
     tab_pix: Option<(u64, Pixmap)>,
@@ -417,6 +430,7 @@ impl App {
         }
         let lyr_w = 12.0 + 14.0 + 7.0 + fonts.measure("Текст", 11.5, true) + 13.0;
         let clip = ClipView::new(&mut fonts);
+        let sites = SitesView::new(&mut fonts);
         let first = tabs[TAB_MUSIC];
         let mut tab_a = [Tween::new(0.0); 10];
         tab_a[TAB_MUSIC].set(1.0);
@@ -441,6 +455,13 @@ impl App {
             beep: None,
             clip,
             pins_save: false,
+            sites,
+            sites_save: false,
+            open_out: None,
+            icon_req: Vec::new(),
+            paste_req: false,
+            dim: None,
+            dlg_card: None,
             sys_key: 0,
             tab_pix: None,
             lyrbtn: None,
@@ -684,7 +705,7 @@ impl App {
 
     /// A text box has the keyboard: the platform has to give it to the island window (and take it back afterwards).
     pub fn keyboard_wanted(&self) -> bool {
-        self.phase == Phase::Open && ((self.tab == TAB_TODO && self.todo.wants_keyboard()) || (self.tab == TAB_CLIP && self.clip.wants_keyboard()))
+        self.phase == Phase::Open && ((self.tab == TAB_TODO && self.todo.wants_keyboard()) || (self.tab == TAB_CLIP && self.clip.wants_keyboard()) || (self.tab == TAB_SITES && self.sites.wants_keyboard()))
     }
 
     /// A key that is not a letter (Backspace, arrows, Enter, Ctrl+C ...).
@@ -695,6 +716,9 @@ impl App {
         if self.tab == TAB_CLIP {
             self.clip.key_down(k, m);
             self.apply_clip();
+        } else if self.tab == TAB_SITES {
+            self.sites.key_down(k, m);
+            self.apply_sites();
         } else {
             self.todo.key_down(&mut self.fonts, k, m);
             self.apply_todo();
@@ -708,6 +732,8 @@ impl App {
         }
         if self.tab == TAB_CLIP {
             self.clip.text(s);
+        } else if self.tab == TAB_SITES {
+            self.sites.text_input(s);
         } else {
             self.todo.text(s);
         }
@@ -718,6 +744,77 @@ impl App {
     pub fn keyboard_lost(&mut self) {
         self.todo.blur();
         self.clip.blur();
+        self.sites.blur();
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------ the tab "Сайты"
+
+    /// The list of sites from its file (`None` = no file yet), once at the start.
+    pub fn load_sites(&mut self, text: Option<&str>) {
+        self.sites.load(text);
+    }
+
+    /// The file of sites has to be written.
+    pub fn take_sites_save(&mut self) -> Option<String> {
+        if std::mem::take(&mut self.sites_save) {
+            Some(self.sites.text())
+        } else {
+            None
+        }
+    }
+
+    /// A site was clicked: open this address in the browser.
+    pub fn take_open_url(&mut self) -> Option<String> {
+        self.open_out.take()
+    }
+
+    /// Hosts whose small pictures are needed (the platform fetches them and calls `set_icon`).
+    pub fn take_icon_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.icon_req)
+    }
+
+    /// The small picture of a site (RGBA, straight), or `None` when the internet did not give one.
+    pub fn set_icon(&mut self, host: &str, img: Option<(u32, u32, Vec<u8>)>) {
+        self.sites.set_icon(host, img);
+        if self.tab == TAB_SITES {
+            self.dirty = true;
+        }
+    }
+
+    /// The button "Из буфера" of the dialog wants the text of the clipboard.
+    pub fn take_paste_request(&mut self) -> bool {
+        std::mem::take(&mut self.paste_req)
+    }
+
+    /// The answer to `take_paste_request` (`None` = no text on the clipboard).
+    pub fn paste_text(&mut self, text: Option<&str>) {
+        self.sites.paste(text);
+        self.dirty = true;
+    }
+
+    pub fn sites(&self) -> &SitesView {
+        &self.sites
+    }
+
+    /// Like `apply_sites`, but without waking the interface (it runs in every tick).
+    fn apply_sites_quiet(&mut self) {
+        for e in self.sites.take_events() {
+            match e {
+                SitesEvent::Open(u) => {
+                    self.open_out = Some(u);
+                    self.collapse();
+                }
+                SitesEvent::Save => self.sites_save = true,
+                SitesEvent::Paste => self.paste_req = true,
+                SitesEvent::Clip(t) => self.clip_out = Some(t),
+                SitesEvent::Icon(h) => self.icon_req.push(h),
+            }
+        }
+    }
+
+    fn apply_sites(&mut self) {
+        self.apply_sites_quiet();
         self.dirty = true;
     }
 
@@ -1011,6 +1108,11 @@ impl App {
                     self.clip.drag_to(&mut self.fonts, x);
                 }
             }
+            Some(Hit::Sites(_)) if self.sites.dragging() => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.sites.drag_to(&mut self.fonts, x);
+                }
+            }
             _ => {}
         }
     }
@@ -1043,6 +1145,11 @@ impl App {
                     self.clip.press(&mut self.fonts, ch, x, false);
                 }
             }
+            Hit::Sites(sh) => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.sites.press(&mut self.fonts, sh, x, false);
+                }
+            }
             _ => {}
         }
         self.dirty = true;
@@ -1056,6 +1163,7 @@ impl App {
         self.snd.release();
         self.todo.release();
         self.clip.release();
+        self.sites.release();
         if let Some(f) = self.drag_frac.take() {
             if self.media.duration_ms > 0 {
                 let ms = (f * self.media.duration_ms as f32) as u64;
@@ -1105,6 +1213,10 @@ impl App {
             Hit::Clip(ch) => {
                 self.clip.click(ch);
                 self.apply_clip();
+            }
+            Hit::Sites(sh) => {
+                self.sites.click(sh);
+                self.apply_sites();
             }
             _ => {}
         }
@@ -1172,6 +1284,7 @@ impl App {
             Phase::Open | Phase::Opening => {
                 self.todo.leave();
                 self.clip.leave();
+                self.sites.leave();
                 self.phase = Phase::Closing;
                 self.t_phase = 0.0;
                 self.retint(0.14, true);
@@ -1314,6 +1427,11 @@ impl App {
         if self.tab == TAB_SYS {
             self.sys.reset();
         }
+        // the island opens on the tab it was closed on: the tiles pop in and the missing pictures are asked for again
+        if self.tab == TAB_SITES {
+            self.sites.enter();
+            self.apply_sites_quiet();
+        }
     }
 
     /// A click on a tab: the light plate glides to it (340 ms, a little overshoot), the labels change colour (240 ms), the old
@@ -1359,11 +1477,19 @@ impl App {
             self.down = None;
             self.clip.leave();
         }
+        if prev == TAB_SITES {
+            self.down = None;
+            self.sites.leave();
+        }
         if i == TAB_TODO {
             self.todo.enter();
         }
         if i == TAB_CLIP {
             self.clip.enter();
+        }
+        if i == TAB_SITES {
+            self.sites.enter();
+            self.apply_sites_quiet();
         }
         self.tab_pix = None;
         self.dirty = true;
@@ -1429,6 +1555,9 @@ impl App {
         self.snd.leave();
         self.todo.leave();
         self.clip.leave();
+        self.sites.leave();
+        self.dim = None;
+        self.dlg_card = None;
         self.lyrbtn = None;
         self.cache = None;
         self.pill_hover = false;
@@ -1524,6 +1653,10 @@ impl App {
             Phase::Collapsed => Hit::Pill,
             Phase::Open => {
                 let (x, y) = self.local(p);
+                // the dialog "Новый сайт" dims the whole panel: the tabs and the close button are under it
+                if self.tab == TAB_SITES && self.sites.modal() {
+                    return Hit::Sites(self.sites.hit_test(x - SEC.0, y - SEC.1).unwrap_or(SitesHit::Dim));
+                }
                 if inside(CLOSE_R, x, y) {
                     return Hit::Close;
                 }
@@ -1552,6 +1685,11 @@ impl App {
                     if self.tab == TAB_CLIP {
                         if let Some(h) = self.clip.hit_test(x - SEC.0, y - SEC.1) {
                             return Hit::Clip(h);
+                        }
+                    }
+                    if self.tab == TAB_SITES {
+                        if let Some(h) = self.sites.hit_test(x - SEC.0, y - SEC.1) {
+                            return Hit::Sites(h);
                         }
                     }
                     return Hit::Panel;
@@ -1708,6 +1846,14 @@ impl App {
             self.apply_clip_quiet();
         }
 
+        // the tab "Сайты": tiles pop in and swell, the dialog fades and shakes, the caret blinks
+        if self.tab == TAB_SITES && matches!(self.phase, Phase::Opening | Phase::Open) {
+            let down = if let Some(Hit::Sites(h)) = self.down { Some(h) } else { None };
+            let pos = self.snd_local();
+            busy |= self.sites.step(dt, pos, down);
+            self.apply_sites_quiet();
+        }
+
         // the tab "Система": its charts glide and its placeholders shimmer (the picture is drawn again only when it changed)
         let sys_live = self.sys_wanted();
         if sys_live {
@@ -1800,7 +1946,7 @@ impl App {
                 }
             }
             Phase::Open => {
-                if self.auto_collapse && self.down.is_none() && !self.todo.wants_keyboard() && !self.clip.wants_keyboard() {
+                if self.auto_collapse && self.down.is_none() && !self.todo.wants_keyboard() && !self.clip.wants_keyboard() && !self.sites.wants_keyboard() {
                     let out = match self.pointer {
                         Some(p) => !self.inside_island(p, 16.0 * self.scale),
                         None => true,
@@ -1862,6 +2008,7 @@ impl App {
             Phase::Open if self.tab == TAB_MUSIC && self.lyr_on && self.media.playing && self.lyr.follows() => Some(100),
             Phase::Open if self.tab == TAB_TODO && self.todo.blinking() => Some(100),
             Phase::Open if self.tab == TAB_CLIP && self.clip.blinking() => Some(100),
+            Phase::Open if self.tab == TAB_SITES && self.sites.blinking() => Some(100),
             Phase::Open => Some(if self.tab == TAB_MUSIC && self.media.playing { 200 } else { 300 }),
             Phase::Collapsed if self.pill.animating() => Some(33),
             Phase::Collapsed if self.pill.pending() => Some(60),
@@ -1975,6 +2122,9 @@ impl App {
         if self.tab == TAB_CLIP {
             self.clip.key().hash(&mut h);
         }
+        if self.tab == TAB_SITES {
+            self.sites.key().hash(&mut h);
+        }
         h.finish()
     }
 
@@ -2012,6 +2162,9 @@ impl App {
             (self.player_key(), self.lyrbtn_key(), self.card_rev, q(self.pl_dx.v), q(self.card_dx.v), q(self.card_a.v)).hash(&mut h);
         } else {
             self.tab_key().hash(&mut h);
+            if self.tab == TAB_SITES && self.sites.dialog_visible() {
+                (self.sites.dialog_key(), (self.sites.dialog_alpha() * 512.0) as i32).hash(&mut h);
+            }
         }
         h.finish()
     }
@@ -2063,11 +2216,28 @@ impl App {
             }
             TAB_TODO => self.todo.draw(&mut self.fonts, s),
             TAB_CLIP => self.clip.draw(&mut self.fonts, s),
+            TAB_SITES => self.sites.draw(&mut self.fonts, s),
             _ => self.draw_soon(s),
         };
         self.tab_pix = Some((key, p));
         self.stats.panel_builds += 1;
         self.stats.panel_ms += t_panel.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// The dim and the card of the dialog "Новый сайт" (the card is drawn again when it changes).
+    fn ensure_dialog(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let s = self.scale;
+        if !matches!(&self.dim, Some((b, _)) if *b == s.to_bits()) {
+            self.dim = Some((s.to_bits(), SitesView::draw_dim(s)));
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.sites.dialog_key(), s.to_bits()).hash(&mut h);
+        let key = h.finish();
+        if !matches!(&self.dlg_card, Some((k, _)) if *k == key) {
+            let pic = self.sites.draw_card(&mut self.fonts, s);
+            self.dlg_card = Some((key, pic));
+        }
     }
 
     /// The "Текст" button on its own small picture.
@@ -2108,6 +2278,9 @@ impl App {
                 self.ensure_lyrbtn();
             } else {
                 self.ensure_tab_panel();
+                if self.tab == TAB_SITES && self.sites.dialog_visible() {
+                    self.ensure_dialog();
+                }
             }
         }
         let compact = if self.compact.v > 0.003 { self.pill.layer(&mut self.fonts, s, shape.x, shape.y, shape.w, self.cover_small.as_ref()) } else { None };
@@ -2121,7 +2294,7 @@ impl App {
             _ => None,
         };
         let mat = Material { glass, tint: self.tint.value(), wash: if self.wash.v > 0.004 { Some((self.wash_rgb, self.wash.v)) } else { None } };
-        let mut layers: Vec<LayerRef> = Vec::with_capacity(5);
+        let mut layers: Vec<LayerRef> = Vec::with_capacity(7);
         if let Some((l, ox, oy)) = &compact {
             layers.push(LayerRef { pix: l, left: *ox, top: *oy as f32, alpha: self.compact.v });
         }
@@ -2153,6 +2326,16 @@ impl App {
             }
             if let Some((_, p)) = &self.panel {
                 layers.push(LayerRef { pix: p, left, top: dy, alpha: content_a });
+            }
+            // the dialog "Новый сайт": a dim over the whole panel (tabs and close button too) and its card
+            if self.tab == TAB_SITES && self.sites.dialog_visible() {
+                let a = content_a * self.sites.dialog_alpha();
+                if let Some((_, d)) = &self.dim {
+                    layers.push(LayerRef { pix: d, left, top: dy, alpha: a });
+                }
+                if let Some((_, c)) = &self.dlg_card {
+                    layers.push(LayerRef { pix: &c.pix, left: left + c.dx, top: dy + c.dy, alpha: a });
+                }
             }
         }
         let sweep = if self.sweep_a.v > 0.004 { Some(Sweep { x: self.sweep_x.v, alpha: self.sweep_a.v }) } else { None };
