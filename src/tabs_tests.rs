@@ -253,6 +253,95 @@ fn the_todo_tab_takes_tasks_and_events_and_asks_for_the_keyboard_only_while_a_bo
 }
 
 #[test]
+fn the_clipboard_tab_copies_pins_searches_and_asks_for_the_keyboard_only_while_the_box_is_in_use() {
+    use crate::field::{Key, Mods};
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let pill = (960, 24);
+    app.load_pins("\"закреплённое\"\nbroken\n");
+    assert_eq!(app.take_pins_save(), None, "loading is not a change");
+    // the history fills up while the island is closed
+    app.clipboard_changed("первый текст");
+    app.clipboard_changed("второй текст");
+    app.clipboard_changed("  ");
+    assert_eq!(app.clip().history().len(), 2);
+    run(&mut app, 0.3, pill);
+    click(&mut app, pill);
+    app.backdrop_failed();
+    run(&mut app, 1.0, pill);
+
+    let p = app.tab_point(5);
+    click(&mut app, p);
+    assert_eq!(app.tab(), 5);
+    run(&mut app, 0.8, p);
+    assert!(!app.keyboard_wanted(), "looking at the tab does not take the keyboard");
+    // the pinned one first, then the newest
+    let texts: Vec<_> = app.clip().row_texts();
+    assert_eq!(texts, vec![("закреплённое".to_string(), true), ("второй текст".to_string(), false), ("первый текст".to_string(), false)]);
+
+    // a click on a card: the text goes to the clipboard, and the echo of our own write changes nothing
+    let c = app.section_point(app.clip().row_point(1));
+    click(&mut app, c);
+    assert_eq!(app.take_clipboard().as_deref(), Some("второй текст"));
+    app.clipboard_changed("второй текст");
+    run(&mut app, 0.3, c);
+    assert_eq!(app.clip().history()[0], "второй текст");
+    assert_eq!(app.clip().history().len(), 2);
+    assert_eq!(app.take_pins_save(), None);
+
+    // the star pins and unpins, every change is written
+    let st = app.section_point(app.clip().star_point(2));
+    click(&mut app, st);
+    assert_eq!(app.take_clipboard(), None, "the star does not copy");
+    let saved = app.take_pins_save().expect("a pin is written");
+    assert!(saved.contains("первый текст") && saved.contains("закреплённое"));
+    assert_eq!(app.clip().row_texts()[0], ("первый текст".to_string(), true));
+    let st = app.section_point(app.clip().star_point(0));
+    click(&mut app, st);
+    assert!(!app.take_pins_save().unwrap().contains("первый текст"));
+
+    // a new text arrives while the tab is open
+    app.clipboard_changed("привет, мир");
+    run(&mut app, 0.3, c);
+    assert_eq!(app.clip().row_texts()[1], ("привет, мир".to_string(), false));
+
+    // search: a click in the box wants the keyboard, the case does not matter
+    let f = app.section_point(app.clip().field_point());
+    click(&mut app, f);
+    assert!(app.keyboard_wanted());
+    app.text_input("ПРИВЕТ");
+    run(&mut app, 0.3, f);
+    assert_eq!(app.clip().row_texts(), vec![("привет, мир".to_string(), false)]);
+    app.text_input("яяя");
+    run(&mut app, 0.3, f);
+    assert_eq!(app.clip().row_count(), 0);
+    // Esc clears the box, the second Esc lets go of the keyboard
+    app.key_down(Key::Escape, Mods::default());
+    assert!(app.keyboard_wanted());
+    assert_eq!(app.clip().query(), "");
+    app.key_down(Key::Escape, Mods::default());
+    assert!(!app.keyboard_wanted());
+    // the text of the search lives through a tab change, the keyboard does not
+    click(&mut app, f);
+    app.text_input("текст");
+    let music = app.tab_point(0);
+    click(&mut app, music);
+    assert!(!app.keyboard_wanted());
+    let p = app.tab_point(5);
+    click(&mut app, p);
+    run(&mut app, 0.8, p);
+    assert_eq!(app.clip().query(), "текст");
+    click(&mut app, f);
+    assert!(app.keyboard_wanted());
+    app.keyboard_lost();
+    assert!(!app.keyboard_wanted(), "another program took the keyboard");
+    click(&mut app, f);
+    app.collapse();
+    assert!(!app.keyboard_wanted());
+}
+
+#[test]
 fn reminders_come_five_minutes_before_and_at_the_start() {
     use crate::calendar::{stamp, to_text, Now};
     let Some(f) = fonts() else { return };

@@ -22,6 +22,8 @@ pub(crate) enum Kind {
     /// previous, play, next
     Transport,
     Tab,
+    /// a wide card that can be clicked (a row of the clipboard history: the `ClipCard` style)
+    Row,
 }
 
 /// The hover glow and the scale of a button: the four storyboards of its style (enter, leave, press, release).
@@ -53,6 +55,10 @@ impl Btn {
                         self.sc.go(0.86, 0.07, Linear);
                     }
                     Kind::Tab => self.sc.go(0.95, 0.08, CubicOut),
+                    Kind::Row => {
+                        self.hov.go(0.22, 0.07, Linear);
+                        self.sc.go(0.985, 0.08, CubicOut);
+                    }
                 }
             } else {
                 match kind {
@@ -65,6 +71,10 @@ impl Btn {
                         self.sc.go(1.06, 0.34, BackOut(0.7));
                     }
                     Kind::Tab => self.sc.go(1.04, 0.30, BackOut(0.6)),
+                    Kind::Row => {
+                        self.hov.go(0.11, 0.20, Linear);
+                        self.sc.go(1.012, 0.30, BackOut(0.6));
+                    }
                 }
             }
         }
@@ -84,6 +94,10 @@ impl Btn {
                         self.hov.go(0.10, 0.16, Linear);
                         self.sc.go(1.04, 0.20, CubicOut);
                     }
+                    Kind::Row => {
+                        self.hov.go(0.11, 0.16, Linear);
+                        self.sc.go(1.012, 0.20, CubicOut);
+                    }
                 }
             } else {
                 match kind {
@@ -95,7 +109,7 @@ impl Btn {
                         self.hov.go(0.0, 0.25, Linear);
                         self.sc.go(1.0, 0.25, Linear);
                     }
-                    Kind::Tab => {
+                    Kind::Tab | Kind::Row => {
                         self.hov.go(0.0, 0.30, Linear);
                         self.sc.go(1.0, 0.30, CubicOut);
                     }

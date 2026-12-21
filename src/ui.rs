@@ -23,6 +23,7 @@ use crate::sysview::{self, SysSample, SysView};
 use crate::text::Fonts;
 use crate::theme;
 use crate::todoview::{TodoEvent, TodoHit, TodoView};
+use crate::clipview::{ClipEvent, ClipHit, ClipView};
 use crate::tween::{Ease, Tween, Tween4};
 use crate::widgets::*;
 use tiny_skia::*;
@@ -42,6 +43,7 @@ const TAB_MUSIC: usize = 0;
 const TAB_TODO: usize = 1;
 const TAB_SYS: usize = 3;
 const TAB_SND: usize = 4;
+const TAB_CLIP: usize = 5;
 
 // Segoe UI as WPF lays it out: the line is 1.33 em high, the baseline 1.079 em below its top
 const ASC: f32 = 1.079;
@@ -110,6 +112,8 @@ pub enum Hit {
     Snd(SndHit),
     /// something in the "Дела" tab
     Todo(TodoHit),
+    /// something in the "Буфер" tab
+    Clip(ClipHit),
 }
 
 impl Hit {
@@ -255,6 +259,9 @@ pub struct App {
     todo_save: bool,
     clip_out: Option<String>,
     beep: Option<bool>,
+    /// the tab "Буфер": the history of the clipboard and the pinned texts (the file of pins has to be written)
+    clip: ClipView,
+    pins_save: bool,
     sys_key: u64,
     /// the contents of a tab other than the music (and a key of what it looks like)
     tab_pix: Option<(u64, Pixmap)>,
@@ -409,6 +416,7 @@ impl App {
             x += w + 18.0 + 2.0;
         }
         let lyr_w = 12.0 + 14.0 + 7.0 + fonts.measure("Текст", 11.5, true) + 13.0;
+        let clip = ClipView::new(&mut fonts);
         let first = tabs[TAB_MUSIC];
         let mut tab_a = [Tween::new(0.0); 10];
         tab_a[TAB_MUSIC].set(1.0);
@@ -431,6 +439,8 @@ impl App {
             todo_save: false,
             clip_out: None,
             beep: None,
+            clip,
+            pins_save: false,
             sys_key: 0,
             tab_pix: None,
             lyrbtn: None,
@@ -674,12 +684,18 @@ impl App {
 
     /// A text box has the keyboard: the platform has to give it to the island window (and take it back afterwards).
     pub fn keyboard_wanted(&self) -> bool {
-        self.tab == TAB_TODO && self.phase == Phase::Open && self.todo.wants_keyboard()
+        self.phase == Phase::Open && ((self.tab == TAB_TODO && self.todo.wants_keyboard()) || (self.tab == TAB_CLIP && self.clip.wants_keyboard()))
     }
 
     /// A key that is not a letter (Backspace, arrows, Enter, Ctrl+C ...).
     pub fn key_down(&mut self, k: Key, m: Mods) {
-        if self.keyboard_wanted() {
+        if !self.keyboard_wanted() {
+            return;
+        }
+        if self.tab == TAB_CLIP {
+            self.clip.key_down(k, m);
+            self.apply_clip();
+        } else {
             self.todo.key_down(&mut self.fonts, k, m);
             self.apply_todo();
         }
@@ -687,15 +703,65 @@ impl App {
 
     /// Typed or pasted characters.
     pub fn text_input(&mut self, s: &str) {
-        if self.keyboard_wanted() {
-            self.todo.text(s);
-            self.dirty = true;
+        if !self.keyboard_wanted() {
+            return;
         }
+        if self.tab == TAB_CLIP {
+            self.clip.text(s);
+        } else {
+            self.todo.text(s);
+        }
+        self.dirty = true;
     }
 
     /// The island window lost the keyboard (the user clicked into another program).
     pub fn keyboard_lost(&mut self) {
         self.todo.blur();
+        self.clip.blur();
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------ the tab "Буфер"
+
+    /// A text appeared on the clipboard (the platform reads it): it goes to the top of the history.
+    pub fn clipboard_changed(&mut self, text: &str) {
+        self.clip.record(text);
+        if self.tab == TAB_CLIP {
+            self.dirty = true;
+        }
+    }
+
+    /// The pinned texts from their file (the text of the file), once at the start.
+    pub fn load_pins(&mut self, text: &str) {
+        self.clip.load_pins(text);
+    }
+
+    /// The file of pinned texts has to be written.
+    pub fn take_pins_save(&mut self) -> Option<String> {
+        if std::mem::take(&mut self.pins_save) {
+            Some(self.clip.pins_text())
+        } else {
+            None
+        }
+    }
+
+    pub fn clip(&self) -> &ClipView {
+        &self.clip
+    }
+
+    /// Like `apply_clip`, but without waking the interface (it runs in every tick).
+    fn apply_clip_quiet(&mut self) {
+        for e in self.clip.take_events() {
+            match e {
+                ClipEvent::Clip(t) => self.clip_out = Some(t),
+                ClipEvent::SavePins => self.pins_save = true,
+                ClipEvent::Release => {}
+            }
+        }
+    }
+
+    fn apply_clip(&mut self) {
+        self.apply_clip_quiet();
         self.dirty = true;
     }
 
@@ -940,6 +1006,11 @@ impl App {
                     self.todo.drag_to(&mut self.fonts, x);
                 }
             }
+            Some(Hit::Clip(_)) if self.clip.dragging() => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.clip.drag_to(&mut self.fonts, x);
+                }
+            }
             _ => {}
         }
     }
@@ -967,6 +1038,11 @@ impl App {
                     self.todo.press(&mut self.fonts, th, x, false);
                 }
             }
+            Hit::Clip(ch) => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.clip.press(&mut self.fonts, ch, x, false);
+                }
+            }
             _ => {}
         }
         self.dirty = true;
@@ -979,6 +1055,7 @@ impl App {
         self.dirty = true;
         self.snd.release();
         self.todo.release();
+        self.clip.release();
         if let Some(f) = self.drag_frac.take() {
             if self.media.duration_ms > 0 {
                 let ms = (f * self.media.duration_ms as f32) as u64;
@@ -1025,6 +1102,10 @@ impl App {
                 self.todo.click(th);
                 self.apply_todo();
             }
+            Hit::Clip(ch) => {
+                self.clip.click(ch);
+                self.apply_clip();
+            }
             _ => {}
         }
     }
@@ -1048,6 +1129,15 @@ impl App {
         if self.tab == TAB_TODO && self.phase == Phase::Open {
             if let Some((x, y)) = self.snd_local() {
                 if self.todo.wheel(x, y, notches) {
+                    self.dirty = true;
+                    return;
+                }
+            }
+        }
+        // the tab "Буфер": the same for the list of cards
+        if self.tab == TAB_CLIP && self.phase == Phase::Open {
+            if let Some((x, y)) = self.snd_local() {
+                if self.clip.wheel(x, y, notches) {
                     self.dirty = true;
                     return;
                 }
@@ -1081,6 +1171,7 @@ impl App {
         match self.phase {
             Phase::Open | Phase::Opening => {
                 self.todo.leave();
+                self.clip.leave();
                 self.phase = Phase::Closing;
                 self.t_phase = 0.0;
                 self.retint(0.14, true);
@@ -1264,8 +1355,15 @@ impl App {
             self.down = None;
             self.todo.leave();
         }
+        if prev == TAB_CLIP {
+            self.down = None;
+            self.clip.leave();
+        }
         if i == TAB_TODO {
             self.todo.enter();
+        }
+        if i == TAB_CLIP {
+            self.clip.enter();
         }
         self.tab_pix = None;
         self.dirty = true;
@@ -1330,6 +1428,7 @@ impl App {
         self.tab_pix = None;
         self.snd.leave();
         self.todo.leave();
+        self.clip.leave();
         self.lyrbtn = None;
         self.cache = None;
         self.pill_hover = false;
@@ -1448,6 +1547,11 @@ impl App {
                     if self.tab == TAB_TODO {
                         if let Some(h) = self.todo.hit_test(x - SEC.0, y - SEC.1) {
                             return Hit::Todo(h);
+                        }
+                    }
+                    if self.tab == TAB_CLIP {
+                        if let Some(h) = self.clip.hit_test(x - SEC.0, y - SEC.1) {
+                            return Hit::Clip(h);
                         }
                     }
                     return Hit::Panel;
@@ -1596,6 +1700,14 @@ impl App {
             self.apply_todo_quiet();
         }
 
+        // the tab "Буфер": cards pop in and flash, the caret blinks
+        if self.tab == TAB_CLIP && matches!(self.phase, Phase::Opening | Phase::Open) {
+            let down = if let Some(Hit::Clip(h)) = self.down { Some(h) } else { None };
+            let pos = self.snd_local();
+            busy |= self.clip.step(dt, pos, down);
+            self.apply_clip_quiet();
+        }
+
         // the tab "Система": its charts glide and its placeholders shimmer (the picture is drawn again only when it changed)
         let sys_live = self.sys_wanted();
         if sys_live {
@@ -1688,7 +1800,7 @@ impl App {
                 }
             }
             Phase::Open => {
-                if self.auto_collapse && self.down.is_none() && !self.todo.wants_keyboard() {
+                if self.auto_collapse && self.down.is_none() && !self.todo.wants_keyboard() && !self.clip.wants_keyboard() {
                     let out = match self.pointer {
                         Some(p) => !self.inside_island(p, 16.0 * self.scale),
                         None => true,
@@ -1749,6 +1861,7 @@ impl App {
             Phase::Open if self.tab == TAB_SYS && self.sys.live() => Some(33),
             Phase::Open if self.tab == TAB_MUSIC && self.lyr_on && self.media.playing && self.lyr.follows() => Some(100),
             Phase::Open if self.tab == TAB_TODO && self.todo.blinking() => Some(100),
+            Phase::Open if self.tab == TAB_CLIP && self.clip.blinking() => Some(100),
             Phase::Open => Some(if self.tab == TAB_MUSIC && self.media.playing { 200 } else { 300 }),
             Phase::Collapsed if self.pill.animating() => Some(33),
             Phase::Collapsed if self.pill.pending() => Some(60),
@@ -1859,6 +1972,9 @@ impl App {
         if self.tab == TAB_TODO {
             self.todo.key().hash(&mut h);
         }
+        if self.tab == TAB_CLIP {
+            self.clip.key().hash(&mut h);
+        }
         h.finish()
     }
 
@@ -1946,6 +2062,7 @@ impl App {
                 self.snd.draw(&mut self.fonts, s, m)
             }
             TAB_TODO => self.todo.draw(&mut self.fonts, s),
+            TAB_CLIP => self.clip.draw(&mut self.fonts, s),
             _ => self.draw_soon(s),
         };
         self.tab_pix = Some((key, p));

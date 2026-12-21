@@ -503,6 +503,114 @@ fn todo(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32
     run(app, 0.8, Some(music));
 }
 
+fn clip(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32, Option<(i32, i32)>)) {
+    use dynamic_island::field::{Key, Mods};
+    app.load_pins("\"Пароль от Wi-Fi: correct-horse-battery\"\n");
+    for t in [
+        "https://github.com/Drouwifn-Debug/dynamic-island-rs/actions",
+        "fn main() {\n    println!(\"hello\");\n}",
+        "Встреча в четверг в 15:30, переговорка на третьем этаже, не забыть принести ноутбук и зарядку, а также распечатанный договор с подписями обеих сторон и все приложения к нему",
+        "+7 999 123-45-67",
+        "Короткий текст",
+        "Ещё одна запись, чтобы список стал длиннее экрана",
+        "Последняя запись для прокрутки",
+    ] {
+        app.clipboard_changed(t);
+    }
+    for k in 1..=6 {
+        app.clipboard_changed(&format!("Запись номер {}", k));
+    }
+    let tab = app.tab_point(5);
+    app.pointer_down(tab.0, tab.1);
+    app.pointer_up(tab.0, tab.1);
+    assert_eq!(app.tab(), 5);
+    run(app, 0.1, Some(tab));
+    save("30_clip_open", app);
+    run(app, 0.12, Some(tab));
+    save("30_clip_rows", app);
+    run(app, 1.0, Some(tab));
+    save("30_clip_full", app);
+    // the pointer over a card and over its star
+    let c = app.section_point(app.clip().row_point(2));
+    app.pointer_move(c.0, c.1);
+    run(app, 0.4, Some(c));
+    save("31_clip_hover_card", app);
+    let st = app.section_point(app.clip().star_point(2));
+    app.pointer_move(st.0, st.1);
+    run(app, 0.4, Some(st));
+    save("31_clip_hover_star", app);
+    // a click: the card flashes green
+    app.pointer_move(c.0, c.1);
+    app.pointer_down(c.0, c.1);
+    run(app, 0.1, Some(c));
+    save("32_clip_pressed", app);
+    app.pointer_up(c.0, c.1);
+    run(app, 0.15, Some(c));
+    save("32_clip_flash_1", app);
+    run(app, 0.6, Some(c));
+    save("32_clip_flash_2", app);
+    run(app, 0.6, Some(c));
+    save("32_clip_flash_3", app);
+    // pin the third card
+    app.pointer_move(st.0, st.1);
+    app.pointer_down(st.0, st.1);
+    app.pointer_up(st.0, st.1);
+    run(app, 0.4, Some(st));
+    save("33_clip_pinned", app);
+    // the wheel
+    app.pointer_move(c.0, c.1);
+    app.wheel(-2.0);
+    run(app, 0.5, Some(c));
+    save("34_clip_scrolled", app);
+    app.wheel(5.0);
+    run(app, 0.5, Some(c));
+    // the search box
+    let f = app.section_point(app.clip().field_point());
+    app.pointer_move(f.0, f.1);
+    app.pointer_down(f.0, f.1);
+    app.pointer_up(f.0, f.1);
+    assert!(app.keyboard_wanted());
+    run(app, 0.4, Some(f));
+    save("35_clip_focus", app);
+    app.text_input("запись");
+    run(app, 0.4, Some(f));
+    save("35_clip_search", app);
+    app.text_input(" нетакой");
+    run(app, 0.4, Some(f));
+    save("36_clip_nothing", app);
+    app.key_down(Key::Escape, Mods::default());
+    app.key_down(Key::Escape, Mods::default());
+    // "Очистить": the history goes, the pins stay
+    let x = app.section_point(app.clip().clear_point());
+    app.pointer_move(x.0, x.1);
+    run(app, 0.3, Some(x));
+    save("37_clip_hover_clear", app);
+    app.pointer_down(x.0, x.1);
+    app.pointer_up(x.0, x.1);
+    run(app, 0.15, Some(x));
+    save("37_clip_cleared_1", app);
+    run(app, 0.8, Some(x));
+    save("37_clip_cleared_2", app);
+    // nothing at all: every pin taken off, the empty state
+    for _ in 0..8 {
+        if app.clip().row_count() == 0 {
+            break;
+        }
+        let st = app.section_point(app.clip().star_point(0));
+        app.pointer_move(st.0, st.1);
+        app.pointer_down(st.0, st.1);
+        app.pointer_up(st.0, st.1);
+        run(app, 0.3, Some(st));
+    }
+    assert_eq!(app.clip().row_count(), 0);
+    run(app, 0.5, None);
+    save("38_clip_empty", app);
+    let music = app.tab_point(0);
+    app.pointer_down(music.0, music.1);
+    app.pointer_up(music.0, music.1);
+    run(app, 0.8, Some(music));
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "preview_out".into());
     let scale: f32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
@@ -712,5 +820,6 @@ fn main() {
     // 9. the tab "Звук"
     sound(&mut app, &save, &run);
     todo(&mut app, &save, &run);
+    clip(&mut app, &save, &run);
     eprintln!("done");
 }

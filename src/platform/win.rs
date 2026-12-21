@@ -31,12 +31,16 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// the clipboard changed (the window is on the list of listeners: `AddClipboardFormatListener`)
+const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WM_MEDIA: u32 = WM_APP + 1;
 const WM_FRAME: u32 = WM_APP + 3;
 const WM_TRAY: u32 = WM_APP + 2;
 const TIMER_ID: usize = 1;
 /// once a second: the clock and the battery
 const TIMER_SLOW: usize = 2;
+/// another program holds the clipboard open: the history reads it again in a moment
+const TIMER_CLIP: usize = 3;
 /// timer_ms value that means: frames are paced by the screen refresh (the pacer thread), not by a timer
 const PACED: u32 = 1;
 static PACE_ON: AtomicBool = AtomicBool::new(false);
@@ -123,6 +127,8 @@ struct State {
     prev_fg: HWND,
     /// the first half of a character outside the basic plane (WM_CHAR delivers UTF-16)
     hi_surrogate: u16,
+    /// how many times the history has already tried to read a clipboard that was busy
+    clip_tries: u8,
 }
 
 thread_local! {
@@ -222,6 +228,9 @@ unsafe fn after(st: &mut State) {
     if let Some((todos, events)) = st.app.take_todo_save() {
         super::save_file("todos.txt", &todos);
         super::save_file("events.txt", &events);
+    }
+    if let Some(p) = st.app.take_pins_save() {
+        super::save_file("pins.txt", &p);
     }
     if let Some(text) = st.app.take_clipboard() {
         clipboard_set(st.hwnd, &text);
@@ -399,7 +408,8 @@ unsafe fn keyboard_release(st: &mut State) {
 /// CF_UNICODETEXT
 const CF_TEXT_W: u32 = 13;
 
-unsafe fn clipboard_get(hwnd: HWND) -> Option<String> {
+/// The text on the clipboard (at most `cap` UTF-16 units). None = no text, or another program has the clipboard open.
+unsafe fn clipboard_get(hwnd: HWND, cap: usize) -> Option<String> {
     if OpenClipboard(hwnd) == 0 {
         return None;
     }
@@ -408,8 +418,10 @@ unsafe fn clipboard_get(hwnd: HWND) -> Option<String> {
     if !h.is_null() {
         let p = GlobalLock(h) as *const u16;
         if !p.is_null() {
+            // the block is not trusted to end with a zero: never read past its size
+            let room = (GlobalSize(h) / 2).min(cap);
             let mut n = 0;
-            while n < 10_000 && *p.add(n) != 0 {
+            while n < room && *p.add(n) != 0 {
                 n += 1;
             }
             out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
@@ -418,6 +430,33 @@ unsafe fn clipboard_get(hwnd: HWND) -> Option<String> {
     }
     CloseClipboard();
     out
+}
+
+/// A program (a password manager, say) asked that what it put on the clipboard is not recorded anywhere.
+unsafe fn clipboard_hidden() -> bool {
+    let f = RegisterClipboardFormatW(w("ExcludeClipboardContentFromMonitorProcessing").as_ptr());
+    f != 0 && IsClipboardFormatAvailable(f) != 0
+}
+
+/// The clipboard changed: the text on it goes to the history of the "Буфер" tab. A picture or files are not recorded. When
+/// another program still has the clipboard open, it is read again after 40 ms (up to four times).
+unsafe fn read_clip(st: &mut State) {
+    KillTimer(st.hwnd, TIMER_CLIP);
+    if IsClipboardFormatAvailable(CF_TEXT_W) == 0 || clipboard_hidden() {
+        st.clip_tries = 0;
+        return;
+    }
+    match clipboard_get(st.hwnd, 40_000) {
+        Some(t) => {
+            st.clip_tries = 0;
+            st.app.clipboard_changed(&t);
+        }
+        None if st.clip_tries < 4 => {
+            st.clip_tries += 1;
+            SetTimer(st.hwnd, TIMER_CLIP, 40, None);
+        }
+        None => st.clip_tries = 0,
+    }
 }
 
 unsafe fn clipboard_set(hwnd: HWND, text: &str) {
@@ -463,7 +502,7 @@ fn key_down(st: &mut State, vk: u32) -> bool {
         0x43 if ctrl => Key::Copy,
         0x58 if ctrl => Key::Cut,
         0x56 if ctrl => {
-            if let Some(t) = unsafe { clipboard_get(st.hwnd) } {
+            if let Some(t) = unsafe { clipboard_get(st.hwnd, 10_000) } {
                 st.app.text_input(&t);
             }
             return true;
@@ -496,6 +535,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
     if msg == WM_DESTROY {
         tray_remove(hwnd);
+        RemoveClipboardFormatListener(hwnd);
         PostQuitMessage(0);
         return 0;
     }
@@ -639,7 +679,16 @@ unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) 
             } else if wp == TIMER_SLOW {
                 poll_system(st);
                 after(st);
+            } else if wp == TIMER_CLIP {
+                read_clip(st);
+                after(st);
             }
+            Some(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            st.clip_tries = 0;
+            read_clip(st);
+            after(st);
             Some(0)
         }
         WM_MEDIA => {
@@ -894,11 +943,16 @@ pub fn run() {
             .ok()
             .map(|h| h.thread().clone());
 
+        // the history of the clipboard: the window is told about every change
+        if AddClipboardFormatListener(hwnd) == 0 {
+            log("clipboard: the history cannot listen to the clipboard");
+        }
         let mut app = App::new(fonts, scale, screen);
         app.load_todo(&super::load_file("todos.txt"), &super::load_file("events.txt"));
+        app.load_pins(&super::load_file("pins.txt"));
         app.set_lyrics_on(super::load_setting("lyrics").map(|v| v != "0").unwrap_or(true));
         ST.with(|c| {
-            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0 });
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
         });
         tray_add(hwnd);
         log(&format!("started: dpi scale {}, screen {}x{}", scale, screen.2, screen.3));
@@ -907,6 +961,8 @@ pub fn run() {
             if let Some(st) = c.borrow_mut().as_mut() {
                 drain_media(st);
                 poll_system(st);
+                // what is on the clipboard now is the first entry of the history
+                read_clip(st);
                 frame(st);
             }
         });
