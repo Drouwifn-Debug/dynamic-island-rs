@@ -466,3 +466,67 @@ fn reminders_come_five_minutes_before_and_at_the_start() {
     app.set_now(Now::new(2026, 12, 16, 21, 10, 1));
     assert_eq!(app.take_beep(), None);
 }
+
+#[test]
+fn the_weather_tab_asks_for_the_forecast_and_adds_and_removes_cities() {
+    use crate::field::{Key, Mods};
+    use crate::weather::{parse_open_meteo, tests::open_meteo_body, CityResult, Found, WxResult};
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let pill = (960, 24);
+    app.load_cities(None);
+    assert!(app.take_weather_request().is_none(), "nothing is asked before the tab is looked at");
+    run(&mut app, 0.3, pill);
+    click(&mut app, pill);
+    app.backdrop_failed();
+    run(&mut app, 1.0, pill);
+
+    let p = app.tab_point(2);
+    click(&mut app, p);
+    assert_eq!(app.tab(), 2);
+    run(&mut app, 0.5, p);
+    let req = app.take_weather_request().expect("the forecast of my place is asked for");
+    assert!(req.auto);
+    assert!(!app.keyboard_wanted());
+    let fc = parse_open_meteo(&open_meteo_body(), &req.key, "Москва", 55.75, 37.62);
+    app.weather_result(WxResult { seq: req.seq, key: req.key, forecast: fc });
+    assert_eq!(app.weather().shown().unwrap().city, "Москва");
+    run(&mut app, 1.0, p);
+
+    // the search card: it takes the keyboard, asks after a pause, Enter adds the first found city
+    let a = app.section_point(app.weather().add_point());
+    click(&mut app, a);
+    assert!(app.keyboard_wanted());
+    app.text_input("Казань");
+    run(&mut app, 0.6, a);
+    let q = app.take_city_request().expect("the city is searched");
+    assert_eq!(q.q, "Казань");
+    app.cities_result(CityResult { id: q.id, ok: true, items: vec![Found { name: "Казань".into(), sub: "Татарстан, Россия".into(), lat: 55.79, lon: 49.12 }] });
+    run(&mut app, 0.4, a);
+    app.key_down(Key::Enter, Mods::default());
+    assert!(!app.keyboard_wanted());
+    assert_eq!(app.take_cities_save().unwrap(), "sel\t0\nКазань\t55.79\t49.12\n");
+    let req = app.take_weather_request().expect("the forecast of the new city is asked for");
+    assert!(!req.auto);
+    assert_eq!(req.lat, Some(55.79));
+    let fc = parse_open_meteo(&open_meteo_body(), &req.key, "Казань", 55.79, 49.12);
+    app.weather_result(WxResult { seq: req.seq, key: req.key, forecast: fc });
+    run(&mut app, 1.0, a);
+
+    // the "×" of the chip takes the city away, my place is back
+    let d = app.section_point(app.weather().del_point(0).unwrap());
+    click(&mut app, d);
+    assert_eq!(app.take_cities_save().unwrap(), "sel\t-1\n");
+    assert!(app.weather().cities().is_empty());
+    run(&mut app, 0.5, d);
+
+    // closing the island closes the search card and lets the keyboard go
+    let a = app.section_point(app.weather().add_point());
+    click(&mut app, a);
+    assert!(app.keyboard_wanted());
+    app.collapse();
+    assert!(!app.keyboard_wanted());
+    run(&mut app, 0.8, pill);
+    assert_eq!(app.phase(), Phase::Collapsed);
+}

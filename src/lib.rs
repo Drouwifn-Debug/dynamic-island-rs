@@ -11,6 +11,7 @@ pub mod lyrview;
 pub mod media;
 pub mod pill;
 pub mod sitesview;
+pub mod svgpath;
 pub mod soundview;
 pub mod spring;
 pub mod sysview;
@@ -19,6 +20,8 @@ pub mod todoview;
 pub mod theme;
 pub mod tween;
 pub mod ui;
+pub mod weather;
+pub mod wxview;
 pub mod widgets;
 
 #[cfg(test)]

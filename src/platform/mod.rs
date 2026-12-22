@@ -4,6 +4,7 @@ use dynamic_island::lyrics::LyrResult;
 use dynamic_island::media::{Cover, MediaState};
 use dynamic_island::soundview::MixItem;
 use dynamic_island::sysview::SysSample;
+use dynamic_island::weather::{CityResult, WxResult};
 
 /// What the media thread tells the interface.
 pub enum MediaMsg {
@@ -19,6 +20,10 @@ pub enum MediaMsg {
     Mix(Vec<MixItem>),
     /// the small picture of a site for the tab "Сайты": the host, and width, height and RGBA (None = the internet did not give one)
     Favicon(String, Option<(u32, u32, Vec<u8>)>),
+    /// the forecast for the tab "Погода"
+    Weather(WxResult),
+    /// the found cities for its search card
+    Cities(CityResult),
 }
 
 /// A tiny log file (%LOCALAPPDATA%\\DynamicIslandRs\\log.txt): the program has no console, so this is how errors can be seen.

@@ -113,6 +113,8 @@ struct State {
     tx_mix: Sender<MixCmd>,
     tx_lyr: Sender<LyrRequest>,
     tx_icon: Sender<String>,
+    tx_wx: Sender<dynamic_island::weather::WxRequest>,
+    tx_city: Sender<dynamic_island::weather::CityRequest>,
     dib: Dib,
     last: Instant,
     timer_ms: u32,
@@ -242,6 +244,16 @@ unsafe fn after(st: &mut State) {
     }
     for h in st.app.take_icon_requests() {
         let _ = st.tx_icon.send(h);
+    }
+    // the tab "Погода": the file of cities and the questions for the internet
+    if let Some(t) = st.app.take_cities_save() {
+        super::save_file("cities.txt", &t);
+    }
+    if let Some(r) = st.app.take_weather_request() {
+        let _ = st.tx_wx.send(r);
+    }
+    if let Some(r) = st.app.take_city_request() {
+        let _ = st.tx_city.send(r);
     }
     if st.app.take_paste_request() {
         let t = clipboard_get(st.hwnd, 10_000);
@@ -550,6 +562,8 @@ unsafe fn drain_media(st: &mut State) {
             MediaMsg::Sys(r) => st.app.set_sys(r),
             MediaMsg::Mix(r) => st.app.set_mix(r),
             MediaMsg::Favicon(h, img) => st.app.set_icon(&h, img),
+            MediaMsg::Weather(r) => st.app.weather_result(r),
+            MediaMsg::Cities(r) => st.app.cities_result(r),
         }
     }
 }
@@ -950,6 +964,10 @@ pub fn run() {
         let (tx_icon, rx_icon) = channel::<String>();
         net::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_lyr);
         net::spawn_icons(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_icon);
+        let (tx_wx, rx_wx) = channel();
+        let (tx_city, rx_city) = channel();
+        net::spawn_weather(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_wx);
+        net::spawn_cities(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_city);
         sys::spawn(hwnd as isize, WM_MEDIA, tx_media.clone());
         mixer::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_mix);
         winrt::spawn(hwnd as isize, WM_MEDIA, tx_media, rx_cmd);
@@ -981,9 +999,10 @@ pub fn run() {
         app.load_todo(&super::load_file("todos.txt"), &super::load_file("events.txt"));
         app.load_pins(&super::load_file("pins.txt"));
         app.load_sites(super::load_file_opt("sites.txt").as_deref());
+        app.load_cities(super::load_file_opt("cities.txt").as_deref());
         app.set_lyrics_on(super::load_setting("lyrics").map(|v| v != "0").unwrap_or(true));
         ST.with(|c| {
-            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
         });
         tray_add(hwnd);
         log(&format!("started: dpi scale {}, screen {}x{}", scale, screen.2, screen.3));

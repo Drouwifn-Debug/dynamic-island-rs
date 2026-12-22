@@ -25,6 +25,8 @@ use crate::theme;
 use crate::todoview::{TodoEvent, TodoHit, TodoView};
 use crate::clipview::{ClipEvent, ClipHit, ClipView};
 use crate::sitesview::{CardPic, SitesEvent, SitesHit, SitesView};
+use crate::weather::{CityRequest, CityResult, WxRequest, WxResult};
+use crate::wxview::{WeatherView, WxEvent, WxHit};
 use crate::tween::{Ease, Tween, Tween4};
 use crate::widgets::*;
 use tiny_skia::*;
@@ -42,6 +44,7 @@ const TABS: [&str; 10] = ["Музыка", "Дела", "Погода", "Сист�
 
 const TAB_MUSIC: usize = 0;
 const TAB_TODO: usize = 1;
+const TAB_WEATHER: usize = 2;
 const TAB_SYS: usize = 3;
 const TAB_SND: usize = 4;
 const TAB_CLIP: usize = 5;
@@ -118,6 +121,8 @@ pub enum Hit {
     Clip(ClipHit),
     /// something in the "Сайты" tab (or in its dialog)
     Sites(SitesHit),
+    /// something in the "Погода" tab (or on its search card)
+    Weather(WxHit),
 }
 
 impl Hit {
@@ -272,6 +277,11 @@ pub struct App {
     open_out: Option<String>,
     icon_req: Vec<String>,
     paste_req: bool,
+    /// the tab "Погода": the forecast and the cities (the file has to be written), the questions for the internet
+    weather: WeatherView,
+    wx_req: Option<WxRequest>,
+    city_req: Option<CityRequest>,
+    cities_save: bool,
     /// the dim behind the dialog "Новый сайт" (for a scale) and its card (for a look)
     dim: Option<(u32, Pixmap)>,
     dlg_card: Option<(u64, CardPic)>,
@@ -431,6 +441,7 @@ impl App {
         let lyr_w = 12.0 + 14.0 + 7.0 + fonts.measure("Текст", 11.5, true) + 13.0;
         let clip = ClipView::new(&mut fonts);
         let sites = SitesView::new(&mut fonts);
+        let weather = WeatherView::new(&mut fonts);
         let first = tabs[TAB_MUSIC];
         let mut tab_a = [Tween::new(0.0); 10];
         tab_a[TAB_MUSIC].set(1.0);
@@ -460,6 +471,10 @@ impl App {
             open_out: None,
             icon_req: Vec::new(),
             paste_req: false,
+            weather,
+            wx_req: None,
+            city_req: None,
+            cities_save: false,
             dim: None,
             dlg_card: None,
             sys_key: 0,
@@ -683,6 +698,7 @@ impl App {
             self.pill.flash_event(&r.text, 7.0);
             self.beep = Some(r.now);
         }
+        self.weather.set_clock(n.mins * 60_000 + n.secs as i64 * 1000);
         self.apply_todo();
         if self.tab == TAB_TODO {
             self.dirty = true;
@@ -705,7 +721,7 @@ impl App {
 
     /// A text box has the keyboard: the platform has to give it to the island window (and take it back afterwards).
     pub fn keyboard_wanted(&self) -> bool {
-        self.phase == Phase::Open && ((self.tab == TAB_TODO && self.todo.wants_keyboard()) || (self.tab == TAB_CLIP && self.clip.wants_keyboard()) || (self.tab == TAB_SITES && self.sites.wants_keyboard()))
+        self.phase == Phase::Open && ((self.tab == TAB_TODO && self.todo.wants_keyboard()) || (self.tab == TAB_CLIP && self.clip.wants_keyboard()) || (self.tab == TAB_SITES && self.sites.wants_keyboard()) || (self.tab == TAB_WEATHER && self.weather.wants_keyboard()))
     }
 
     /// A key that is not a letter (Backspace, arrows, Enter, Ctrl+C ...).
@@ -719,6 +735,9 @@ impl App {
         } else if self.tab == TAB_SITES {
             self.sites.key_down(k, m);
             self.apply_sites();
+        } else if self.tab == TAB_WEATHER {
+            self.weather.key_down(&mut self.fonts, k, m);
+            self.apply_weather();
         } else {
             self.todo.key_down(&mut self.fonts, k, m);
             self.apply_todo();
@@ -734,6 +753,8 @@ impl App {
             self.clip.text(s);
         } else if self.tab == TAB_SITES {
             self.sites.text_input(s);
+        } else if self.tab == TAB_WEATHER {
+            self.weather.text_input(s);
         } else {
             self.todo.text(s);
         }
@@ -745,6 +766,7 @@ impl App {
         self.todo.blur();
         self.clip.blur();
         self.sites.blur();
+        self.weather.blur();
         self.dirty = true;
     }
 
@@ -815,6 +837,71 @@ impl App {
 
     fn apply_sites(&mut self) {
         self.apply_sites_quiet();
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------ the tab "Погода"
+
+    /// The saved cities from their file (`None` = no file yet), once at the start.
+    pub fn load_cities(&mut self, text: Option<&str>) {
+        self.weather.load(&mut self.fonts, text);
+    }
+
+    /// The file of cities has to be written.
+    pub fn take_cities_save(&mut self) -> Option<String> {
+        if std::mem::take(&mut self.cities_save) {
+            Some(self.weather.text())
+        } else {
+            None
+        }
+    }
+
+    /// The forecast is wanted (the platform asks the internet and calls `weather_result`). Only the newest question matters.
+    pub fn take_weather_request(&mut self) -> Option<WxRequest> {
+        self.wx_req.take()
+    }
+
+    /// A city is being searched (the platform asks the internet and calls `cities_result`).
+    pub fn take_city_request(&mut self) -> Option<CityRequest> {
+        self.city_req.take()
+    }
+
+    /// The answer to `take_weather_request`.
+    pub fn weather_result(&mut self, r: WxResult) {
+        self.weather.receive(&mut self.fonts, r);
+        self.apply_weather_quiet();
+        if self.tab == TAB_WEATHER {
+            self.dirty = true;
+        }
+    }
+
+    /// The answer to `take_city_request`.
+    pub fn cities_result(&mut self, r: CityResult) {
+        self.weather.receive_cities(r);
+        self.apply_weather_quiet();
+        if self.tab == TAB_WEATHER {
+            self.dirty = true;
+        }
+    }
+
+    pub fn weather(&self) -> &WeatherView {
+        &self.weather
+    }
+
+    /// Like `apply_weather`, but without waking the interface (it runs in every tick).
+    fn apply_weather_quiet(&mut self) {
+        for e in self.weather.take_events() {
+            match e {
+                WxEvent::Request(r) => self.wx_req = Some(r),
+                WxEvent::Search(r) => self.city_req = Some(r),
+                WxEvent::Save => self.cities_save = true,
+                WxEvent::Clip(t) => self.clip_out = Some(t),
+            }
+        }
+    }
+
+    fn apply_weather(&mut self) {
+        self.apply_weather_quiet();
         self.dirty = true;
     }
 
@@ -1113,6 +1200,11 @@ impl App {
                     self.sites.drag_to(&mut self.fonts, x);
                 }
             }
+            Some(Hit::Weather(_)) if self.weather.dragging() => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.weather.drag_to(&mut self.fonts, x);
+                }
+            }
             _ => {}
         }
     }
@@ -1150,6 +1242,11 @@ impl App {
                     self.sites.press(&mut self.fonts, sh, x, false);
                 }
             }
+            Hit::Weather(wh) => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.weather.press(&mut self.fonts, wh, x, false);
+                }
+            }
             _ => {}
         }
         self.dirty = true;
@@ -1164,6 +1261,7 @@ impl App {
         self.todo.release();
         self.clip.release();
         self.sites.release();
+        self.weather.release();
         if let Some(f) = self.drag_frac.take() {
             if self.media.duration_ms > 0 {
                 let ms = (f * self.media.duration_ms as f32) as u64;
@@ -1217,6 +1315,10 @@ impl App {
             Hit::Sites(sh) => {
                 self.sites.click(sh);
                 self.apply_sites();
+            }
+            Hit::Weather(wh) => {
+                self.weather.click(&mut self.fonts, wh);
+                self.apply_weather();
             }
             _ => {}
         }
@@ -1285,6 +1387,7 @@ impl App {
                 self.todo.leave();
                 self.clip.leave();
                 self.sites.leave();
+                self.weather.leave();
                 self.phase = Phase::Closing;
                 self.t_phase = 0.0;
                 self.retint(0.14, true);
@@ -1432,6 +1535,10 @@ impl App {
             self.sites.enter();
             self.apply_sites_quiet();
         }
+        if self.tab == TAB_WEATHER {
+            self.weather.enter(&mut self.fonts);
+            self.apply_weather_quiet();
+        }
     }
 
     /// A click on a tab: the light plate glides to it (340 ms, a little overshoot), the labels change colour (240 ms), the old
@@ -1481,6 +1588,10 @@ impl App {
             self.down = None;
             self.sites.leave();
         }
+        if prev == TAB_WEATHER {
+            self.down = None;
+            self.weather.leave();
+        }
         if i == TAB_TODO {
             self.todo.enter();
         }
@@ -1490,6 +1601,10 @@ impl App {
         if i == TAB_SITES {
             self.sites.enter();
             self.apply_sites_quiet();
+        }
+        if i == TAB_WEATHER {
+            self.weather.enter(&mut self.fonts);
+            self.apply_weather_quiet();
         }
         self.tab_pix = None;
         self.dirty = true;
@@ -1556,6 +1671,7 @@ impl App {
         self.todo.leave();
         self.clip.leave();
         self.sites.leave();
+        self.weather.leave();
         self.dim = None;
         self.dlg_card = None;
         self.lyrbtn = None;
@@ -1690,6 +1806,11 @@ impl App {
                     if self.tab == TAB_SITES {
                         if let Some(h) = self.sites.hit_test(x - SEC.0, y - SEC.1) {
                             return Hit::Sites(h);
+                        }
+                    }
+                    if self.tab == TAB_WEATHER {
+                        if let Some(h) = self.weather.hit_test(x - SEC.0, y - SEC.1) {
+                            return Hit::Weather(h);
                         }
                     }
                     return Hit::Panel;
@@ -1854,6 +1975,14 @@ impl App {
             self.apply_sites_quiet();
         }
 
+        // the tab "Погода": the cards pop in, the chips and the search card glide, the caret blinks, a failed forecast is asked again
+        if self.tab == TAB_WEATHER && matches!(self.phase, Phase::Opening | Phase::Open) {
+            let down = if let Some(Hit::Weather(h)) = self.down { Some(h) } else { None };
+            let pos = self.snd_local();
+            busy |= self.weather.step(dt, pos, down);
+            self.apply_weather_quiet();
+        }
+
         // the tab "Система": its charts glide and its placeholders shimmer (the picture is drawn again only when it changed)
         let sys_live = self.sys_wanted();
         if sys_live {
@@ -1946,7 +2075,7 @@ impl App {
                 }
             }
             Phase::Open => {
-                if self.auto_collapse && self.down.is_none() && !self.todo.wants_keyboard() && !self.clip.wants_keyboard() && !self.sites.wants_keyboard() {
+                if self.auto_collapse && self.down.is_none() && !self.todo.wants_keyboard() && !self.clip.wants_keyboard() && !self.sites.wants_keyboard() && !self.weather.wants_keyboard() {
                     let out = match self.pointer {
                         Some(p) => !self.inside_island(p, 16.0 * self.scale),
                         None => true,
@@ -2009,6 +2138,7 @@ impl App {
             Phase::Open if self.tab == TAB_TODO && self.todo.blinking() => Some(100),
             Phase::Open if self.tab == TAB_CLIP && self.clip.blinking() => Some(100),
             Phase::Open if self.tab == TAB_SITES && self.sites.blinking() => Some(100),
+            Phase::Open if self.tab == TAB_WEATHER && self.weather.blinking() => Some(100),
             Phase::Open => Some(if self.tab == TAB_MUSIC && self.media.playing { 200 } else { 300 }),
             Phase::Collapsed if self.pill.animating() => Some(33),
             Phase::Collapsed if self.pill.pending() => Some(60),
@@ -2125,6 +2255,9 @@ impl App {
         if self.tab == TAB_SITES {
             self.sites.key().hash(&mut h);
         }
+        if self.tab == TAB_WEATHER {
+            self.weather.key().hash(&mut h);
+        }
         h.finish()
     }
 
@@ -2217,6 +2350,7 @@ impl App {
             TAB_TODO => self.todo.draw(&mut self.fonts, s),
             TAB_CLIP => self.clip.draw(&mut self.fonts, s),
             TAB_SITES => self.sites.draw(&mut self.fonts, s),
+            TAB_WEATHER => self.weather.draw(&mut self.fonts, s),
             _ => self.draw_soon(s),
         };
         self.tab_pix = Some((key, p));

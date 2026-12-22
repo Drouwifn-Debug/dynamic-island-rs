@@ -739,6 +739,89 @@ fn sites(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f3
     run(app, 0.8, Some(m));
 }
 
+fn weather(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32, Option<(i32, i32)>)) {
+    use dynamic_island::weather::{CityResult, Day, Forecast, Found, Hour, WxIcon, WxResult};
+    let click = |app: &mut App, p: (i32, i32)| {
+        app.pointer_move(p.0, p.1);
+        app.pointer_down(p.0, p.1);
+        app.pointer_up(p.0, p.1);
+    };
+    let fake = |key: &str, city: &str| {
+        let icons = [WxIcon::Sun, WxIcon::PCloud, WxIcon::Cloud, WxIcon::Fog, WxIcon::Drizzle, WxIcon::Rain, WxIcon::Snow, WxIcon::Storm, WxIcon::Moon];
+        Forecast {
+            key: key.into(),
+            city: city.into(),
+            lat: 55.75,
+            lon: 37.62,
+            at: 0,
+            temp: -4,
+            feels: -9,
+            hum: 81,
+            wind: 12,
+            press: 757,
+            uv: 1.0,
+            rain_p: 40,
+            cond: "Переменная облачность".into(),
+            icon: WxIcon::PCloud,
+            sunrise: "08:58".into(),
+            sunset: "15:58".into(),
+            hi: -2,
+            lo: -7,
+            hours: (0..8).map(|i| Hour { t: if i == 0 { "Сейчас".into() } else { format!("{:02}:00", (14 + i * 2) % 24) }, icon: icons[i], v: -4 - i as i32 }).collect(),
+            days: ["Сегодня", "Завтра", "Чт", "Пт", "Сб"].iter().enumerate().map(|(i, d)| Day { d: d.to_string(), icon: icons[(i + 4) % 9], hi: -2 + i as i32, lo: -7 - i as i32 }).collect(),
+        }
+    };
+    let answer = |app: &mut App, city: &str| {
+        let r = app.take_weather_request().expect("request");
+        let f = fake(&r.key, city);
+        app.weather_result(WxResult { seq: r.seq, key: r.key, forecast: Some(f) });
+    };
+    let tab = app.tab_point(2);
+    click(app, tab);
+    assert_eq!(app.tab(), 2);
+    run(app, 0.5, Some(tab));
+    save("50_weather_loading", app);
+    answer(app, "Москва");
+    run(app, 0.12, Some(tab));
+    save("51_weather_pop", app);
+    run(app, 1.2, Some(tab));
+    save("51_weather", app);
+    // the search card
+    let a = app.section_point(app.weather().add_point());
+    click(app, a);
+    run(app, 0.5, Some(a));
+    save("52_search_empty", app);
+    app.text_input("Каз");
+    run(app, 0.45, Some(a));
+    let q = app.take_city_request().expect("search");
+    let found = |n: &str, s: &str| Found { name: n.into(), sub: s.into(), lat: 55.79, lon: 49.12 };
+    app.cities_result(CityResult { id: q.id, ok: true, items: vec![found("Казань", "Татарстан, Россия"), found("Казанское", "Тюменская область, Россия"), found("Казанлык", "Старозагорская область, Болгария")] });
+    run(app, 0.6, Some(a));
+    save("52_search_results", app);
+    let row = app.section_point(app.weather().search_point(dynamic_island::wxview::WxHit::Result(0)));
+    click(app, row);
+    answer(app, "Казань");
+    run(app, 1.2, Some(row));
+    save("53_city", app);
+    // the pointer over the "×" of the chip
+    let d = app.section_point(app.weather().del_point(0).unwrap());
+    app.pointer_move(d.0, d.1);
+    run(app, 0.4, Some(d));
+    save("53_hover_del", app);
+    // two rows of chips and a failed forecast
+    app.load_cities(Some("sel\t2\nСанкт-Петербург\t59.9\t30.3\nНижний Новгород\t56.3\t44.0\nЮжно-Сахалинск\t46.9\t142.7\nПетропавловск-Камчатский\t53.0\t158.6\nКазань\t55.8\t49.1\nЕкатеринбург\t56.8\t60.6\n"));
+    let music = app.tab_point(0);
+    click(app, music);
+    run(app, 0.4, Some(music));
+    click(app, tab);
+    let r = app.take_weather_request().expect("request");
+    app.weather_result(WxResult { seq: r.seq, key: r.key, forecast: None });
+    run(app, 1.2, Some(tab));
+    save("54_fail_two_rows", app);
+    click(app, music);
+    run(app, 0.5, Some(music));
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "preview_out".into());
     let scale: f32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
@@ -950,5 +1033,6 @@ fn main() {
     todo(&mut app, &save, &run);
     clip(&mut app, &save, &run);
     sites(&mut app, &save, &run);
+    weather(&mut app, &save, &run);
     eprintln!("done");
 }

@@ -1,7 +1,9 @@
-//! The internet for the lyrics: WinHTTP (it is part of Windows, so no extra libraries), and the thread that does the lookups.
+//! The internet (lyrics, icons of sites, weather): WinHTTP (it is part of Windows, so no extra libraries), and the thread that does the lookups.
 
 use super::MediaMsg;
 use dynamic_island::lyrics::{resolve, LyrRequest, LyrResult, LyrState};
+use dynamic_island::weather::{search_city, url_encode, CityRequest, CityResult, Net, Resolver, WxRequest, WxResult};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, Sender};
@@ -157,19 +159,6 @@ pub fn spawn(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<LyrReques
     });
 }
 
-/// A host as it goes into the query of an address: letters, digits and "-._~" stay, everything else becomes %XX.
-fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
-}
-
 /// The thread of the small pictures of sites (the tab "Сайты"): gets a host, fetches its icon from the favicon service of
 /// Google (the same one the old island used), decodes it and sends it to the window. One host after another.
 pub fn spawn_icons(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<String>) {
@@ -207,6 +196,84 @@ pub fn spawn_icons(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<Str
             };
             super::log(&format!("favicon: {} -> {} in {:.0} ms", host, if img.is_some() { "ok" } else { "none" }, t0.elapsed().as_secs_f32() * 1000.0));
             if tx.send(MediaMsg::Favicon(host, img)).is_ok() {
+                unsafe {
+                    PostMessageW(hwnd as _, msg, 0, 0);
+                }
+            }
+        }
+    });
+}
+
+/// One connection per server, kept between questions.
+#[derive(Default)]
+struct Conns(HashMap<String, Http>);
+
+impl Net for Conns {
+    fn get(&mut self, host: &str, path: &str) -> Result<String, String> {
+        // a kept connection may have been closed by the server: then one more try with a new one
+        if let Some(h) = self.0.get(host) {
+            match h.get(path) {
+                Ok(b) => return Ok(b),
+                Err(e) => {
+                    self.0.remove(host);
+                    if e.starts_with("HTTP ") {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let h = Http::new(host)?;
+        let r = h.get(path);
+        if r.is_ok() {
+            self.0.insert(host.to_string(), h);
+        }
+        r
+    }
+
+    fn log(&mut self, msg: &str) {
+        super::log(&format!("weather: {}", msg));
+    }
+}
+
+/// The thread of the forecast (the tab "Погода"). Only the newest question matters.
+pub fn spawn_weather(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<WxRequest>) {
+    let _ = std::thread::Builder::new().name("weather".into()).spawn(move || {
+        let mut net = Conns::default();
+        let mut resolver = Resolver::new();
+        while let Ok(mut req) = rx.recv() {
+            while let Ok(n) = rx.try_recv() {
+                req = n;
+            }
+            let t0 = std::time::Instant::now();
+            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+            let forecast = resolver.weather(&req, now_ms, &mut net);
+            super::log(&format!("weather: {} -> {} in {:.0} ms", req.key, if forecast.is_some() { "ok" } else { "none" }, t0.elapsed().as_secs_f32() * 1000.0));
+            if tx.send(MediaMsg::Weather(WxResult { seq: req.seq, key: req.key, forecast })).is_ok() {
+                unsafe {
+                    PostMessageW(hwnd as _, msg, 0, 0);
+                }
+            }
+        }
+    });
+}
+
+/// The thread of the city search (its own, so that typing never waits for a slow forecast).
+pub fn spawn_cities(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<CityRequest>) {
+    let _ = std::thread::Builder::new().name("cities".into()).spawn(move || {
+        let mut net = Conns::default();
+        while let Ok(mut req) = rx.recv() {
+            while let Ok(n) = rx.try_recv() {
+                req = n;
+            }
+            let res = match search_city(&req.q, &mut net) {
+                Ok(items) => CityResult { id: req.id, ok: true, items },
+                Err(e) => {
+                    super::log(&format!("cities: {}", e));
+                    CityResult { id: req.id, ok: false, items: Vec::new() }
+                }
+            };
+            super::log(&format!("cities: {} found", res.items.len()));
+            if tx.send(MediaMsg::Cities(res)).is_ok() {
                 unsafe {
                     PostMessageW(hwnd as _, msg, 0, 0);
                 }
