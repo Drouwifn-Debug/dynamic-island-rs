@@ -14,6 +14,7 @@ use crate::draw::*;
 use crate::field::{Key, Mods};
 use crate::lens::{render_lens, LensParams};
 use crate::lyrics::{LyrRequest, LyrResult};
+use crate::lookview::{Look, LookEvent, LookHit, LookView};
 use crate::lyrview::LyrView;
 use crate::media::{Cmd, Cover, MediaState};
 use crate::pill::{self, Battery, Clock, Pill};
@@ -49,6 +50,7 @@ const TAB_SYS: usize = 3;
 const TAB_SND: usize = 4;
 const TAB_CLIP: usize = 5;
 const TAB_SITES: usize = 6;
+const TAB_LOOK: usize = 8;
 
 // Segoe UI as WPF lays it out: the line is 1.33 em high, the baseline 1.079 em below its top
 const ASC: f32 = 1.079;
@@ -123,6 +125,8 @@ pub enum Hit {
     Sites(SitesHit),
     /// something in the "Погода" tab (or on its search card)
     Weather(WxHit),
+    /// something in the "Вид" tab
+    Look(LookHit),
 }
 
 impl Hit {
@@ -179,6 +183,49 @@ struct Glass {
     /// opaque, panel size
     pix: Pixmap,
     luma: f32,
+    /// made with the lens (not plain frosted glass): the tint follows the brightness behind it
+    lens: bool,
+}
+
+/// The grab of the screen behind the open panel.
+struct Grab {
+    raw: Vec<u8>,
+    w: usize,
+    h: usize,
+    hole: Option<backdrop::Hole>,
+}
+
+/// The glass from a grab, as wide and high as the panel: with `refract` above zero the edge bends the picture (the lens),
+/// with zero it is the plain frosted glass.
+fn make_glass(g: &Grab, s: f32, refract: u8) -> Option<Glass> {
+    let lens = refract > 0;
+    let down = if lens { (2.0 * s).floor().max(2.0) as usize } else { (4.0 * s).round().max(2.0) as usize };
+    let (snap_w, snap_h, luma, data) = if lens {
+        let snap = backdrop::prepare(&g.raw, g.w, g.h, g.hole, down)?;
+        let p = LensParams { strength: (refract as f32 / 100.0).min(1.2), bevel_px: 30.0 * snap.w as f32 / 660.0, ..LensParams::default() };
+        let data = render_lens(&snap, &p, 0.0, 0.0, snap.w as f32, snap.h as f32, PANEL_R * s / down as f32);
+        (snap.w, snap.h, snap.luma, data)
+    } else {
+        // as blurred as the old 4 px Gaussian on a picture reduced four times
+        let snap = backdrop::prepare_with(&g.raw, g.w, g.h, g.hole, down, 24, 1.55)?;
+        (snap.w, snap.h, snap.luma, snap.rgba)
+    };
+    let small = Pixmap::from_vec(data, IntSize::from_wh(snap_w as u32, snap_h as u32)?)?;
+    // enlarge once to the size of the panel, so drawing it later is a plain copy
+    let (gw, gh) = ((PANEL_W * s).round() as u32, (PANEL_H * s).round() as u32);
+    let mut pix = Pixmap::new(gw, gh)?;
+    let tr = Transform::from_row(gw as f32 / small.width() as f32, 0.0, 0.0, gh as f32 / small.height() as f32, 0.0, 0.0);
+    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+    pix.draw_pixmap(0, 0, small.as_ref(), &paint, tr, None);
+    // opaque: what was left see-through is filled with the dark base colour
+    for px in pix.data_mut().chunks_exact_mut(4) {
+        let inv = 255 - px[3] as u32;
+        px[0] = (px[0] as u32 + 9 * inv / 255).min(255) as u8;
+        px[1] = (px[1] as u32 + 9 * inv / 255).min(255) as u8;
+        px[2] = (px[2] as u32 + 12 * inv / 255).min(255) as u8;
+        px[3] = 255;
+    }
+    Some(Glass { pix, luma, lens })
 }
 
 /// How long drawing took (milliseconds, summed over `frames`): the platform writes it to the log.
@@ -261,6 +308,14 @@ pub struct App {
     sec_dy: Tween,
     // the tab "Система"
     sys: SysView,
+    /// the tab "Вид": the settings of the look (the settings file has to be written)
+    look: LookView,
+    look_save: bool,
+    /// the grab of the screen behind the open panel, so that the glass can be made again when its settings change
+    grab: Option<Grab>,
+    /// the lens has to be drawn again (not more often than every 40 ms while a slider is dragged)
+    glass_stale: bool,
+    glass_at: f32,
     snd: SoundView,
     mix_cmds: Vec<MixCmd>,
     todo: TodoView,
@@ -445,6 +500,8 @@ impl App {
         let first = tabs[TAB_MUSIC];
         let mut tab_a = [Tween::new(0.0); 10];
         tab_a[TAB_MUSIC].set(1.0);
+        let mut look = LookView::new();
+        look.prepare(&mut fonts);
         let mut a = App {
             fonts,
             scale,
@@ -459,6 +516,11 @@ impl App {
             sec_dy: Tween::new(0.0),
             sys: SysView::new(),
             snd: SoundView::new(),
+            look,
+            look_save: false,
+            grab: None,
+            glass_stale: false,
+            glass_at: 0.0,
             mix_cmds: Vec::new(),
             todo: TodoView::new(),
             todo_save: false,
@@ -1125,46 +1187,106 @@ impl App {
         if self.phase != Phase::Wait {
             return;
         }
-        let s = self.scale;
-        let down = (2.0 * s).round().max(1.0) as usize;
         let hole = self.asked.as_ref().map(|r| (r.hole.0.max(0) as usize, r.hole.1.max(0) as usize, r.hole.2.max(0) as usize, r.hole.3.max(0) as usize));
-        self.glass = None;
-        self.glass_id = self.glass_id.wrapping_add(1);
-        if let Some(snap) = backdrop::prepare(raw_bgra, w, h, hole, down) {
-            let mut p = LensParams::default();
-            p.bevel_px = 30.0 * snap.w as f32 / 660.0;
-            let data = render_lens(&snap, &p, 0.0, 0.0, snap.w as f32, snap.h as f32, PANEL_R * s / down as f32);
-            if let Some(size) = IntSize::from_wh(snap.w as u32, snap.h as u32) {
-                if let Some(small) = Pixmap::from_vec(data, size) {
-                    // enlarge once to the size of the panel, so drawing it later is a plain copy
-                    let (gw, gh) = ((PANEL_W * s).round() as u32, (PANEL_H * s).round() as u32);
-                    if let Some(mut pix) = Pixmap::new(gw, gh) {
-                        let tr = Transform::from_row(gw as f32 / small.width() as f32, 0.0, 0.0, gh as f32 / small.height() as f32, 0.0, 0.0);
-                        let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
-                        pix.draw_pixmap(0, 0, small.as_ref(), &paint, tr, None);
-                        // opaque: what the lens left see-through is filled with the dark base colour
-                        for px in pix.data_mut().chunks_exact_mut(4) {
-                            let inv = 255 - px[3] as u32;
-                            px[0] = (px[0] as u32 + 9 * inv / 255).min(255) as u8;
-                            px[1] = (px[1] as u32 + 9 * inv / 255).min(255) as u8;
-                            px[2] = (px[2] as u32 + 12 * inv / 255).min(255) as u8;
-                            px[3] = 255;
-                        }
-                        self.glass = Some(Glass { pix, luma: snap.luma });
-                    }
-                }
-            }
-        }
+        self.grab = Some(Grab { raw: raw_bgra.to_vec(), w, h, hole });
+        self.build_glass();
         self.begin_open();
     }
 
     /// The grab did not work: open without glass (the tint alone, a little see-through).
     pub fn backdrop_failed(&mut self) {
         if self.phase == Phase::Wait {
+            self.grab = None;
             self.glass = None;
             self.glass_id = self.glass_id.wrapping_add(1);
             self.begin_open();
         }
+    }
+
+    /// Makes the picture of the glass from the grab, as the settings say: the lens, plain frosted glass or nothing.
+    fn build_glass(&mut self) {
+        self.glass_id = self.glass_id.wrapping_add(1);
+        let l = self.look.look;
+        self.glass = if l.glass { self.grab.as_ref().and_then(|g| make_glass(g, self.scale, l.refract)) } else { None };
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------ the tab "Вид"
+
+    /// The settings of the look from the file (`get` returns the value of a name).
+    pub fn load_look(&mut self, get: impl Fn(&str) -> Option<String>) {
+        self.look.load(Look::parse(get));
+        self.pill_look();
+        self.retint(0.0, false);
+        self.rewash();
+        self.dirty = true;
+    }
+
+    /// The settings file has to be written: `name, value` pairs.
+    pub fn take_look_save(&mut self) -> Option<Vec<(&'static str, String)>> {
+        if std::mem::take(&mut self.look_save) {
+            Some(self.look.look.pairs())
+        } else {
+            None
+        }
+    }
+
+    /// The picture behind the panel is there (for tests).
+    pub fn has_glass(&self) -> bool {
+        self.glass.is_some()
+    }
+
+    /// The tab "Вид" as the island knows it (for tests and the preview).
+    pub fn look(&self) -> &LookView {
+        &self.look
+    }
+
+    /// The texts and the colour of the pill follow the settings.
+    fn pill_look(&mut self) {
+        let l = self.look.look;
+        let mut o = self.pill.opts;
+        o.music_text = l.music_text;
+        o.idle_text = l.idle_text;
+        self.pill.set_options(&mut self.fonts, o);
+        self.pill.set_accent(l.accent);
+    }
+
+    fn apply_look(&mut self) {
+        let events = self.look.take_events();
+        if events.is_empty() {
+            return;
+        }
+        let open = matches!(self.phase, Phase::Opening | Phase::Open);
+        for e in events {
+            match e {
+                LookEvent::Tint(dur) => {
+                    self.pill.set_accent(self.look.look.accent);
+                    self.retint(dur, false);
+                    self.rewash();
+                }
+                LookEvent::Glass => {
+                    if self.look.look.glass {
+                        if open {
+                            self.build_glass();
+                            self.bd.set(0.0);
+                            self.bd.go(1.0, 0.26, Ease::Linear);
+                        }
+                    } else {
+                        self.bd.go(0.0, 0.16, Ease::Linear);
+                    }
+                    self.retint(0.26, false);
+                    self.rewash();
+                }
+                LookEvent::Refract => {
+                    if open {
+                        self.glass_stale = true;
+                    }
+                }
+                LookEvent::Pill => self.pill_look(),
+                LookEvent::Save => self.look_save = true,
+            }
+        }
+        self.dirty = true;
     }
 
     pub fn pointer_move(&mut self, sx: i32, sy: i32) {
@@ -1179,6 +1301,12 @@ impl App {
         match self.down {
             Some(Hit::Prog) => self.drag_progress(),
             Some(Hit::Vol) => self.drag_volume(),
+            Some(Hit::Look(_)) if self.look.dragging() => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.look.drag_to(x);
+                    self.apply_look();
+                }
+            }
             Some(Hit::Snd(_)) if self.snd.dragging() => {
                 if let Some((x, _)) = self.snd_local() {
                     self.snd.drag_to(x);
@@ -1221,6 +1349,12 @@ impl App {
         match h {
             Hit::Prog if self.media.active => self.drag_progress(),
             Hit::Vol => self.drag_volume(),
+            Hit::Look(lh) => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.look.press(lh, x);
+                    self.apply_look();
+                }
+            }
             Hit::Snd(sh) => {
                 if let Some((x, _)) = self.snd_local() {
                     self.snd.press(sh, x);
@@ -1262,6 +1396,8 @@ impl App {
         self.clip.release();
         self.sites.release();
         self.weather.release();
+        self.look.release();
+        self.apply_look();
         if let Some(f) = self.drag_frac.take() {
             if self.media.duration_ms > 0 {
                 let ms = (f * self.media.duration_ms as f32) as u64;
@@ -1300,6 +1436,10 @@ impl App {
             }
             Hit::Lyr => self.toggle_lyrics(),
             Hit::Tab(i) => self.set_tab(i),
+            Hit::Look(lh) => {
+                self.look.click(lh);
+                self.apply_look();
+            }
             Hit::Snd(sh) => {
                 self.snd.click(sh);
                 self.apply_snd();
@@ -1329,6 +1469,15 @@ impl App {
         let h = self.hit();
         if h == Hit::None {
             return;
+        }
+        // the tab "Вид": over a slider the wheel moves it
+        if self.tab == TAB_LOOK && self.phase == Phase::Open {
+            if let Some((x, y)) = self.snd_local() {
+                if self.look.wheel(x, y, notches) {
+                    self.apply_look();
+                    return;
+                }
+            }
         }
         // the "Звук" tab: over a slider the wheel moves it, over the list it scrolls
         if self.tab == TAB_SND && self.phase == Phase::Open {
@@ -1388,6 +1537,8 @@ impl App {
                 self.clip.leave();
                 self.sites.leave();
                 self.weather.leave();
+                self.look.leave();
+                self.apply_look();
                 self.phase = Phase::Closing;
                 self.t_phase = 0.0;
                 self.retint(0.14, true);
@@ -1539,6 +1690,9 @@ impl App {
             self.weather.enter(&mut self.fonts);
             self.apply_weather_quiet();
         }
+        if self.tab == TAB_LOOK {
+            self.look.enter();
+        }
     }
 
     /// A click on a tab: the light plate glides to it (340 ms, a little overshoot), the labels change colour (240 ms), the old
@@ -1591,6 +1745,14 @@ impl App {
         if prev == TAB_WEATHER {
             self.down = None;
             self.weather.leave();
+        }
+        if prev == TAB_LOOK {
+            self.down = None;
+            self.look.leave();
+            self.apply_look();
+        }
+        if i == TAB_LOOK {
+            self.look.enter();
         }
         if i == TAB_TODO {
             self.todo.enter();
@@ -1672,6 +1834,10 @@ impl App {
         self.clip.leave();
         self.sites.leave();
         self.weather.leave();
+        self.look.leave();
+        self.apply_look();
+        self.grab = None;
+        self.glass_stale = false;
         self.dim = None;
         self.dlg_card = None;
         self.lyrbtn = None;
@@ -1686,36 +1852,56 @@ impl App {
         self.dirty = true;
     }
 
-    /// The colour of the pill / glass: a dark base plus a part of the cover colour, see-through a little.
+    /// The colour that tints the glass: the theme, else the cover of the song, else nothing (then the accent decides).
+    fn base_tint(&self) -> Option<[u8; 3]> {
+        self.look.look.theme_color().or(if self.media.active || self.expanded { self.cover_tint } else { None })
+    }
+
+    /// The colour of the pill / glass: a dark base plus a part of the colour above, see-through a little.
     /// `solid` = the panel is going away (no glass behind the tint any more).
     fn retint(&mut self, dur: f32, solid: bool) {
-        let base = if self.media.active || self.expanded { self.cover_tint } else { None };
-        let (m, k) = match base {
-            // the accent of the old island is F2F2F2 (not saturated): a weak mix
-            None => ([242.0f32, 242.0, 242.0], 0.03f32),
-            Some(t) => ([t[0] as f32, t[1] as f32, t[2] as f32], 0.30),
+        let l = self.look.look;
+        let (m, mut k) = match self.base_tint() {
+            // no theme and no cover: the accent, the more colourful it is the stronger
+            None => {
+                let c = l.accent;
+                let sat = (c.iter().max().copied().unwrap_or(0) - c.iter().min().copied().unwrap_or(0)) as f32 / 255.0;
+                (c, 0.03 + 0.24 * sat)
+            }
+            Some(t) => (t, 0.30),
         };
-        let r = (11.0 + m[0] * k).min(255.0).round();
-        let g = (11.0 + m[1] * k).min(255.0).round();
-        let b = (15.0 + m[2] * k).min(255.0).round();
+        if !l.glass {
+            k *= 0.6;
+        }
+        let r = (11.0 + m[0] as f32 * k).min(255.0).round();
+        let g = (11.0 + m[1] as f32 * k).min(255.0).round();
+        let b = (15.0 + m[2] as f32 * k).min(255.0).round();
         let closing = self.phase == Phase::Closing;
         let a = match &self.glass {
-            // glass alpha 55 %: lighter over bright backdrops, denser over dark ones
-            Some(gl) if self.expanded && !closing && !solid => (167.5 * (0.50 + 0.42 * gl.luma)).clamp(70.0, 236.0).round(),
+            _ if !l.glass => 255.0,
+            // over the glass the transparency of the user; with the lens lighter over bright backdrops, denser over dark ones
+            Some(gl) if self.expanded && !closing && !solid => {
+                let al = (250.0 - 1.5 * l.alpha as f32).round().clamp(80.0, 246.0);
+                if gl.lens {
+                    (al * (0.50 + 0.42 * gl.luma)).clamp(70.0, 236.0).round()
+                } else {
+                    al
+                }
+            }
             _ => 234.0,
         };
         self.tint.go([r, g, b, a], dur, Ease::CubicOut);
     }
 
-    /// The colour wash (two soft glows) shows with a cover, on the open panel and on the pill that plays music.
+    /// The colour wash (two soft glows) shows with a theme or a cover, on the open panel and on the pill that plays music.
     fn rewash(&mut self) {
-        let base = if self.media.active || self.expanded { self.cover_tint } else { None };
-        match base {
-            Some(t) => {
+        let show = self.look.look.glass && (self.expanded || self.media.active);
+        match self.base_tint() {
+            Some(t) if show => {
                 self.wash_rgb = [t[0] as f32, t[1] as f32, t[2] as f32];
                 self.wash.go(if self.expanded { 0.72 } else { 0.6 }, 0.42, Ease::Linear);
             }
-            None => self.wash.go(0.0, 0.30, Ease::Linear),
+            _ => self.wash.go(0.0, 0.30, Ease::Linear),
         }
     }
 
@@ -1788,6 +1974,11 @@ impl App {
                 }
                 // the rest belongs to the music tab
                 if self.tab != TAB_MUSIC {
+                    if self.tab == TAB_LOOK {
+                        if let Some(h) = self.look.hit_test(x - SEC.0, y - SEC.1) {
+                            return Hit::Look(h);
+                        }
+                    }
                     if self.tab == TAB_SND {
                         if let Some(h) = self.snd.hit_test(x - SEC.0, y - SEC.1) {
                             return Hit::Snd(h);
@@ -1943,6 +2134,22 @@ impl App {
             }
         }
         busy |= self.lyr.tick(dt, self.position_ms() / 1000.0, showing);
+
+        // the tab "Вид": chips swell, the switch glides, the colour of the preview moves
+        if self.tab == TAB_LOOK && matches!(self.phase, Phase::Opening | Phase::Open) {
+            let hover = if let Hit::Look(h) = hit { Some(h) } else { None };
+            let down = if let Some(Hit::Look(h)) = self.down { Some(h) } else { None };
+            let pos = self.snd_local();
+            busy |= self.look.step(dt, pos, hover, down);
+        }
+        if self.glass_stale && self.clock - self.glass_at >= 0.04 {
+            self.glass_stale = false;
+            self.glass_at = self.clock;
+            self.build_glass();
+            self.retint(0.2, false);
+            changed = true;
+        }
+        busy |= self.glass_stale;
 
         // the tab "Звук": rows pop in, sliders thicken (the picture is drawn again when its key changes)
         if self.sound_wanted() {
@@ -2204,7 +2411,7 @@ impl App {
         let t2 = std::time::Instant::now();
         self.stats.build_ms += (t2 - t0).as_secs_f32() * 1000.0;
 
-        compose::rim(&mut out, shape, self.rim_dir, s);
+        compose::rim(&mut out, shape, self.rim_dir, s, self.look.look.glass);
         self.stats.rim_ms += t2.elapsed().as_secs_f32() * 1000.0;
         self.stats.frames += 1;
         self.stats.max_ms = self.stats.max_ms.max(t0.elapsed().as_secs_f32() * 1000.0);
@@ -2243,6 +2450,9 @@ impl App {
         if self.tab == TAB_SYS {
             self.sys.key().hash(&mut h);
         }
+        if self.tab == TAB_LOOK {
+            self.look.key().hash(&mut h);
+        }
         if self.tab == TAB_SND {
             self.snd.key(self.master()).hash(&mut h);
         }
@@ -2265,7 +2475,7 @@ impl App {
     fn player_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.cover_id, self.scale.to_bits(), q(self.pl_k.v)).hash(&mut h);
+        (self.cover_id, self.scale.to_bits(), q(self.pl_k.v), self.look.look.accent).hash(&mut h);
         for i in [2usize, 3, 4, 17] {
             (q(self.btn[i].hov.v), q(self.btn[i].sc.v)).hash(&mut h);
         }
@@ -2343,6 +2553,7 @@ impl App {
         let s = self.scale;
         let p = match self.tab {
             TAB_SYS => self.sys.draw(&mut self.fonts, s),
+            TAB_LOOK => self.look.draw(&mut self.fonts, s),
             TAB_SND => {
                 let m = self.master();
                 self.snd.draw(&mut self.fonts, s, m)
@@ -2427,7 +2638,7 @@ impl App {
             Some(g) if self.bd.v > 0.002 => Some(GlassRef { pix: &g.pix, left, top, opacity: self.bd.v }),
             _ => None,
         };
-        let mat = Material { glass, tint: self.tint.value(), wash: if self.wash.v > 0.004 { Some((self.wash_rgb, self.wash.v)) } else { None } };
+        let mat = Material { glass, tint: self.tint.value(), wash: if self.wash.v > 0.004 { Some((self.wash_rgb, self.wash.v)) } else { None }, shine: if self.look.look.glass { 1.0 } else { 0.5 } };
         let mut layers: Vec<LayerRef> = Vec::with_capacity(7);
         if let Some((l, ox, oy)) = &compact {
             layers.push(LayerRef { pix: l, left: *ox, top: *oy as f32, alpha: self.compact.v });
@@ -2615,7 +2826,8 @@ impl App {
         // ---- progress
         let frac = self.frac();
         let pos = if self.drag_frac.is_some() { frac * m.duration_ms as f32 } else { self.position_ms() };
-        draw_slider(pm, &mut self.fonts, s, sh(PROG_R), frac, self.sl[0], self.tip[0], &if m.duration_ms > 0 { fmt_time(self.tip[0].1 * m.duration_ms as f32) } else { "–:––".to_string() }, 1.0);
+        let accent = self.look.look.accent;
+        draw_slider_in(pm, &mut self.fonts, s, sh(PROG_R), frac, self.sl[0], self.tip[0], &if m.duration_ms > 0 { fmt_time(self.tip[0].1 * m.duration_ms as f32) } else { "–:––".to_string() }, 1.0, accent);
         let left = fmt_time(pos);
         let right = if m.duration_ms > 0 { format!("-{}", fmt_time(m.duration_ms as f32 - pos)) } else { "-0:00".to_string() };
         let tb = y(TIME_TOP + ASC * 10.5);

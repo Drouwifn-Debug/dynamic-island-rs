@@ -6,6 +6,7 @@ pub mod compose;
 pub mod draw;
 pub mod field;
 pub mod lens;
+pub mod lookview;
 pub mod lyrics;
 pub mod lyrview;
 pub mod media;

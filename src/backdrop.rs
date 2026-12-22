@@ -8,6 +8,12 @@ pub type Hole = (usize, usize, usize, usize);
 /// `raw` is BGRA (what GDI gives), `w * h` pixels. `hole` is the place of the island itself: Windows puts it into the grab,
 /// so it is painted over with the neighbouring pixels (a horizontal gradient). `down` is the reduction factor.
 pub fn prepare(raw: &[u8], w: usize, h: usize, hole: Option<Hole>, down: usize) -> Option<Snapshot> {
+    // a light blur, so the lens does not show single pixels, and a little more colour, like the glass of the phone
+    prepare_with(raw, w, h, hole, down, 3, 1.3)
+}
+
+/// The same with a chosen blur (`passes` box passes of radius 1 each way) and saturation: plain frosted glass wants more.
+pub fn prepare_with(raw: &[u8], w: usize, h: usize, hole: Option<Hole>, down: usize, passes: usize, sat: f32) -> Option<Snapshot> {
     if w < 16 || h < 16 || raw.len() < w * h * 4 {
         return None;
     }
@@ -64,18 +70,16 @@ pub fn prepare(raw: &[u8], w: usize, h: usize, hole: Option<Hole>, down: usize) 
             small[o + 2] = acc[2] / area;
         }
     }
-    // a light blur (three box passes of radius 1 each way), so the lens does not show single pixels
-    for _ in 0..3 {
+    for _ in 0..passes {
         small = box_blur_1(&small, ow, oh);
     }
 
-    // a little more colour, like the glass of the phone; mean brightness for the tint
+    // the colour, and the mean brightness for the tint
     let mut out = vec![255u8; ow * oh * 4];
     let mut sum = 0f64;
     for i in 0..ow * oh {
         let (r, g, b) = (small[i * 3], small[i * 3 + 1], small[i * 3 + 2]);
         let l = 0.299 * r + 0.587 * g + 0.114 * b;
-        let sat = 1.3;
         let (r, g, b) = (l + (r - l) * sat, l + (g - l) * sat, l + (b - l) * sat);
         out[i * 4] = r.clamp(0.0, 255.0) as u8;
         out[i * 4 + 1] = g.clamp(0.0, 255.0) as u8;

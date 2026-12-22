@@ -249,6 +249,12 @@ unsafe fn after(st: &mut State) {
     if let Some(t) = st.app.take_cities_save() {
         super::save_file("cities.txt", &t);
     }
+    // the tab "Вид": the look goes into the settings file
+    if let Some(pairs) = st.app.take_look_save() {
+        for (name, value) in pairs {
+            super::save_setting(name, &value);
+        }
+    }
     if let Some(r) = st.app.take_weather_request() {
         let _ = st.tx_wx.send(r);
     }
@@ -1001,6 +1007,7 @@ pub fn run() {
         app.load_sites(super::load_file_opt("sites.txt").as_deref());
         app.load_cities(super::load_file_opt("cities.txt").as_deref());
         app.set_lyrics_on(super::load_setting("lyrics").map(|v| v != "0").unwrap_or(true));
+        app.load_look(super::load_setting);
         ST.with(|c| {
             *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
         });

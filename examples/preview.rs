@@ -822,6 +822,59 @@ fn weather(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, 
     run(app, 0.5, Some(music));
 }
 
+fn look(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32, Option<(i32, i32)>)) {
+    use dynamic_island::lookview::LookView;
+    let click = |app: &mut App, p: (i32, i32)| {
+        app.pointer_move(p.0, p.1);
+        app.pointer_down(p.0, p.1);
+        app.pointer_up(p.0, p.1);
+    };
+    let tab = app.tab_point(8);
+    click(app, tab);
+    assert_eq!(app.tab(), 8);
+    run(app, 0.16, Some(tab));
+    save("60_look_pop", app);
+    run(app, 1.2, Some(tab));
+    save("60_look", app);
+    let p = app.section_point(LookView::theme_at(4));
+    app.pointer_move(p.0, p.1);
+    run(app, 0.4, Some(p));
+    save("61_hover_theme", app);
+    click(app, p);
+    let p = app.section_point(LookView::dot_at(11));
+    click(app, p);
+    run(app, 0.8, Some(p));
+    save("62_forest_green", app);
+    // the refraction slider under the pointer: its bubble; then dragged to nothing (frosted glass)
+    let p = app.section_point(LookView::slider_at(1, 0.85));
+    app.pointer_move(p.0, p.1);
+    run(app, 0.4, Some(p));
+    save("63_hover_slider", app);
+    app.pointer_down(p.0, p.1);
+    let z = app.section_point(LookView::slider_at(1, 0.0));
+    app.pointer_move(z.0, z.1);
+    run(app, 0.5, Some(z));
+    save("63_drag_frosted", app);
+    app.pointer_up(z.0, z.1);
+    let p = app.section_point(LookView::switch_at());
+    click(app, p);
+    run(app, 0.8, Some(p));
+    save("64_glass_off", app);
+    click(app, p);
+    let p = app.section_point(LookView::theme_at(0));
+    click(app, p);
+    let p = app.section_point(app.look().music_at(2));
+    click(app, p);
+    run(app, 0.8, Some(p));
+    save("65_auto_both", app);
+    // the accent on the player
+    app.set_media(MediaState { active: true, playing: true, title: "Midnight City".into(), artist: "M83".into(), position_ms: 90_000, duration_ms: 240_000, ..MediaState::default() });
+    let music = app.tab_point(0);
+    click(app, music);
+    run(app, 1.0, Some(music));
+    save("66_player_accent", app);
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "preview_out".into());
     let scale: f32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
@@ -1034,5 +1087,6 @@ fn main() {
     clip(&mut app, &save, &run);
     sites(&mut app, &save, &run);
     weather(&mut app, &save, &run);
+    look(&mut app, &save, &run);
     eprintln!("done");
 }

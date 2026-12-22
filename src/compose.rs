@@ -38,6 +38,8 @@ pub struct Material<'a> {
     pub tint: [f32; 4],
     /// colour of the two glows and the opacity of both
     pub wash: Option<([f32; 3], f32)>,
+    /// opacity of the vertical shine (1 with glass, half without)
+    pub shine: f32,
 }
 
 /// A premultiplied RGBA picture over the glass. `top` may be fractional (the panel glides up while it opens).
@@ -117,6 +119,7 @@ struct Ctx<'a> {
     cnx2: Vec<f32>,
     wlut: [Vec<u8>; 3],
     wop: f32,
+    shine: f32,
     layers: &'a [LayerRef<'a>],
     sweep: Option<Sweep>,
     sn: f32,
@@ -174,7 +177,7 @@ pub fn compose(out: &mut Pixmap, sh: Shape, mat: &Material, layers: &[LayerRef],
         None => ([Vec::new(), Vec::new(), Vec::new()], 0.0),
     };
     let (sn, cs) = 16f32.to_radians().sin_cos();
-    let ctx = Ctx { sh, s, fw, xa, xb, n, y0, r, cx, cy, hx, hy, tp, glass, glut, galpha, tile, wash: wash.is_some(), nc, cnx1, cnx2, wlut, wop, layers, sweep, sn, cs };
+    let ctx = Ctx { sh, s, fw, xa, xb, n, y0, r, cx, cy, hx, hy, tp, glass, glut, galpha, tile, wash: wash.is_some(), nc, cnx1, cnx2, wlut, wop, shine: mat.shine, layers, sweep, sn, cs };
 
     // bands of rows (a multiple of 4 each, the wash is measured every 4th row from the first one)
     let rows = (y1 - y0) as usize;
@@ -201,7 +204,7 @@ pub fn compose(out: &mut Pixmap, sh: Shape, mat: &Material, layers: &[LayerRef],
 
 /// The rows `ya..yb` of the island; `dst` is the part of the frame that holds exactly these rows.
 fn compose_band(c: &Ctx, dst: &mut [u8], ya: i32, yb: i32) {
-    let Ctx { sh, s, fw, xa, xb, n, y0, r, cx, cy, hx, hy, tp, glass, ref glut, galpha, tile, nc, ref cnx1, ref cnx2, ref wlut, wop, layers, sweep, sn, cs, .. } = *c;
+    let Ctx { sh, s, fw, xa, xb, n, y0, r, cx, cy, hx, hy, tp, glass, ref glut, galpha, tile, nc, ref cnx1, ref cnx2, ref wlut, wop, shine, layers, sweep, sn, cs, .. } = *c;
     let wash = c.wash;
     let mut row = vec![0u8; n * 4];
     let mut tmp: Vec<u8> = Vec::new();
@@ -329,7 +332,7 @@ fn compose_band(c: &Ctx, dst: &mut [u8], ya: i32, yb: i32) {
         }
 
         // ---- shine (above the contents)
-        let sa = (shine_at((fy + 0.5 - sh.y) / sh.h) * 255.0 + 0.5) as u32;
+        let sa = (shine_at((fy + 0.5 - sh.y) / sh.h) * shine * 255.0 + 0.5) as u32;
         if sa > 0 {
             let isa = 255 - sa;
             for v in row.iter_mut() {
@@ -464,7 +467,7 @@ const GLOW_STOPS: [(f32, f32); 3] = [(0.0, 46.0 / 255.0), (0.45, 8.0 / 255.0), (
 
 /// The rim: a thin bright line around the island (1.1 px) with a soft inner glow. Both gradients run from `(0,0)` to `(1,1)` of
 /// the island's own box; `dir` turns them so that the bright end faces the pointer (default `(-0.7071, -0.7071)`).
-pub fn rim(out: &mut Pixmap, sh: Shape, dir: (f32, f32), s: f32) {
+pub fn rim(out: &mut Pixmap, sh: Shape, dir: (f32, f32), s: f32, glow: bool) {
     let (mut lx, mut ly) = dir;
     let mut nn = (lx * lx + ly * ly).sqrt();
     if nn < 1e-6 {
@@ -482,7 +485,8 @@ pub fn rim(out: &mut Pixmap, sh: Shape, dir: (f32, f32), s: f32) {
     };
     let r = sh.radius();
     // the inner glow (a blurred 3 px border): a few bands of different width that add up to a soft falloff
-    for (inset, k) in [(3.0f32, 0.06f32), (2.5, 0.11), (2.0, 0.18), (1.5, 0.25)] {
+    let bands: &[(f32, f32)] = if glow { &[(3.0, 0.06), (2.5, 0.11), (2.0, 0.18), (1.5, 0.25)] } else { &[] };
+    for &(inset, k) in bands {
         let g = inset * s;
         if sh.w - 2.0 * g < 2.0 || sh.h - 2.0 * g < 2.0 {
             continue;
@@ -505,7 +509,7 @@ mod tests {
     fn opaque_tint_makes_an_opaque_body() {
         let mut out = Pixmap::new(200, 100).unwrap();
         let sh = Shape { x: 20.0, y: 10.0, w: 160.0, h: 60.0, r: 30.0 };
-        let mat = Material { glass: None, tint: [20.0, 40.0, 60.0, 255.0], wash: None };
+        let mat = Material { glass: None, tint: [20.0, 40.0, 60.0, 255.0], wash: None, shine: 1.0 };
         compose(&mut out, sh, &mat, &[], None, 1.0);
         let p = &out.data()[((40 * 200 + 100) * 4) as usize..][..4];
         // BGRA, a little lighter because of the shine
@@ -519,7 +523,7 @@ mod tests {
     fn translucent_tint_stays_translucent() {
         let mut out = Pixmap::new(200, 100).unwrap();
         let sh = Shape { x: 20.0, y: 10.0, w: 160.0, h: 60.0, r: 30.0 };
-        let mat = Material { glass: None, tint: [18.0, 18.0, 22.0, 234.0], wash: None };
+        let mat = Material { glass: None, tint: [18.0, 18.0, 22.0, 234.0], wash: None, shine: 1.0 };
         compose(&mut out, sh, &mat, &[], None, 1.0);
         let p = &out.data()[((40 * 200 + 100) * 4) as usize..][..4];
         // the shine makes it a little denser
@@ -559,11 +563,11 @@ mod bench {
         };
         let g = || Some(GlassRef { pix: &glass, left: 66, top: 40, opacity: 0.8 });
         let lay = [LayerRef { pix: &compact, left: 300, top: 40.0, alpha: 0.5 }, LayerRef { pix: &panel, left: 66, top: 44.5, alpha: 0.7 }];
-        run("tint only", &Material { glass: None, tint: [20.0, 20.0, 24.0, 234.0], wash: None }, &[], None, &mut out);
-        run("+glass", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: None }, &[], None, &mut out);
-        run("+wash", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: Some(([200.0, 90.0, 120.0], 0.7)) }, &[], None, &mut out);
-        run("+layers", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: Some(([200.0, 90.0, 120.0], 0.7)) }, &lay, None, &mut out);
-        run("+sweep", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: Some(([200.0, 90.0, 120.0], 0.7)) }, &lay, Some(Sweep { x: 300.0, alpha: 0.4 }), &mut out);
+        run("tint only", &Material { glass: None, tint: [20.0, 20.0, 24.0, 234.0], wash: None, shine: 1.0 }, &[], None, &mut out);
+        run("+glass", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: None, shine: 1.0 }, &[], None, &mut out);
+        run("+wash", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: Some(([200.0, 90.0, 120.0], 0.7)), shine: 1.0 }, &[], None, &mut out);
+        run("+layers", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: Some(([200.0, 90.0, 120.0], 0.7)), shine: 1.0 }, &lay, None, &mut out);
+        run("+sweep", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: Some(([200.0, 90.0, 120.0], 0.7)), shine: 1.0 }, &lay, Some(Sweep { x: 300.0, alpha: 0.4 }), &mut out);
         let t = Instant::now();
         for _ in 0..20 {
             shadow(&mut out, sh, 1.0);
@@ -571,7 +575,7 @@ mod bench {
         eprintln!("{:<28} {:.2} ms", "shadow", t.elapsed().as_secs_f32() * 1000.0 / 20.0);
         let t = Instant::now();
         for _ in 0..20 {
-            rim(&mut out, sh, (-0.7, -0.7), 1.0);
+            rim(&mut out, sh, (-0.7, -0.7), 1.0, true);
         }
         eprintln!("{:<28} {:.2} ms", "rim", t.elapsed().as_secs_f32() * 1000.0 / 20.0);
     }

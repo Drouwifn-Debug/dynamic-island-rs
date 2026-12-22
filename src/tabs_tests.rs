@@ -530,3 +530,86 @@ fn the_weather_tab_asks_for_the_forecast_and_adds_and_removes_cities() {
     run(&mut app, 0.8, pill);
     assert_eq!(app.phase(), Phase::Collapsed);
 }
+
+#[test]
+fn the_look_tab_changes_the_island_at_once_and_is_remembered() {
+    use crate::lookview::LookView;
+    use crate::pill::{IdleText, MusicText};
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let pill = (960, 24);
+    app.load_look(|name| match name {
+        "pillIdle" => Some("clock".to_string()),
+        "glassAlpha" => Some("40".to_string()),
+        _ => None,
+    });
+    assert_eq!(app.pill_options().idle_text, IdleText::Clock);
+    assert!(app.take_look_save().is_none(), "reading the settings does not write them");
+    run(&mut app, 0.3, pill);
+    click(&mut app, pill);
+    let req = app.take_backdrop_request().unwrap();
+    let raw: Vec<u8> = (0..(req.w * req.h) as usize).flat_map(|i| [(i % 251) as u8, (i % 13) as u8 * 19, 180, 0]).collect();
+    app.provide_backdrop(&raw, req.w as usize, req.h as usize);
+    run(&mut app, 1.0, pill);
+
+    let p = app.tab_point(8);
+    click(&mut app, p);
+    assert_eq!(app.tab(), 8);
+    run(&mut app, 1.0, p);
+    assert!(app.has_glass());
+
+    let at = |app: &App, p: (f32, f32)| app.section_point(p);
+    // a theme, a colour, a text of the pill: each is written at once
+    let p = at(&app, LookView::theme_at(2));
+    click(&mut app, p);
+    assert_eq!(value(app.take_look_save(), "theme"), "ocean");
+    let p = at(&app, LookView::dot_at(15));
+    click(&mut app, p);
+    assert_eq!(value(app.take_look_save(), "accent"), "10,132,255");
+    let p = at(&app, app.look().music_at(2));
+    click(&mut app, p);
+    assert_eq!(app.pill_options().music_text, MusicText::Both);
+    assert_eq!(value(app.take_look_save(), "pillMusic"), "both");
+
+    // the refraction is dragged down to nothing: the glass is made again (frosted), the save comes with the release
+    let a = at(&app, LookView::slider_at(1, 0.85));
+    app.pointer_down(a.0, a.1);
+    let b = at(&app, LookView::slider_at(1, 0.0));
+    app.pointer_move(b.0 - 20, b.1);
+    run(&mut app, 0.3, b);
+    assert!(app.take_look_save().is_none());
+    app.pointer_up(b.0 - 20, b.1);
+    assert_eq!(value(app.take_look_save(), "glassRefract"), "0");
+    assert!(app.has_glass());
+
+    // the wheel over the transparency
+    let p = at(&app, LookView::slider_at(0, 0.5));
+    app.pointer_move(p.0, p.1);
+    app.wheel(1.0);
+    assert_eq!(value(app.take_look_save(), "glassAlpha"), "45");
+
+    // glass off and on again while the panel is open
+    let p = at(&app, LookView::switch_at());
+    click(&mut app, p);
+    assert_eq!(value(app.take_look_save(), "glass"), "0");
+    run(&mut app, 0.6, p);
+    click(&mut app, p);
+    assert_eq!(value(app.take_look_save(), "glass"), "1");
+    run(&mut app, 0.6, p);
+    assert!(app.has_glass());
+
+    // closing and opening again: the tab and the choices stay
+    app.collapse();
+    run(&mut app, 1.0, (0, 600));
+    assert_eq!(app.phase(), Phase::Collapsed);
+    click(&mut app, pill);
+    app.backdrop_failed();
+    run(&mut app, 1.0, pill);
+    assert_eq!(app.tab(), 8);
+    assert_eq!(app.look().look.theme, 2);
+}
+
+fn value(pairs: Option<Vec<(&'static str, String)>>, name: &str) -> String {
+    pairs.expect("the settings are written").into_iter().find(|p| p.0 == name).expect("the name").1
+}

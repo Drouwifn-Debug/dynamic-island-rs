@@ -26,6 +26,8 @@ pub(crate) enum Kind {
     Row,
     /// a tile of a site (the `SiteTile` style): it swells with a little overshoot and sinks when pressed
     Tile,
+    /// a colour dot (the `DotBtn` style): a ring fades in (`hov`) while it swells
+    Dot,
 }
 
 /// The hover glow and the scale of a button: the four storyboards of its style (enter, leave, press, release).
@@ -65,6 +67,7 @@ impl Btn {
                         self.hov.go(0.22, 0.07, Linear);
                         self.sc.go(0.94, 0.08, CubicOut);
                     }
+                    Kind::Dot => self.sc.go(0.88, 0.08, CubicOut),
                 }
             } else {
                 match kind {
@@ -85,6 +88,7 @@ impl Btn {
                         self.hov.go(0.11, 0.20, Linear);
                         self.sc.go(1.05, 0.30, BackOut(0.6));
                     }
+                    Kind::Dot => self.sc.go(1.2, 0.30, BackOut(0.6)),
                 }
             }
         }
@@ -112,6 +116,10 @@ impl Btn {
                         self.hov.go(0.11, 0.18, Linear);
                         self.sc.go(1.05, 0.34, BackOut(0.6));
                     }
+                    Kind::Dot => {
+                        self.hov.go(1.0, 0.18, Linear);
+                        self.sc.go(1.2, 0.34, BackOut(0.6));
+                    }
                 }
             } else {
                 match kind {
@@ -123,7 +131,7 @@ impl Btn {
                         self.hov.go(0.0, 0.25, Linear);
                         self.sc.go(1.0, 0.25, Linear);
                     }
-                    Kind::Tab | Kind::Row | Kind::Tile => {
+                    Kind::Tab | Kind::Row | Kind::Tile | Kind::Dot => {
                         self.hov.go(0.0, 0.30, Linear);
                         self.sc.go(1.0, 0.30, CubicOut);
                     }
@@ -204,6 +212,12 @@ pub(crate) fn icon_button(pm: &mut Pixmap, s: f32, r: Rect4, b: Btn, bg: f32, ra
 /// A slider of the old island: a rounded track and fill that thicken (6 -> 10 px), a white knob and a bubble with the value.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_slider(pm: &mut Pixmap, fonts: &mut Fonts, s: f32, r: Rect4, frac: f32, sl: Slider, tip: (f32, f32), tip_text: &str, alpha: f32) {
+    draw_slider_in(pm, fonts, s, r, frac, sl, tip, tip_text, alpha, [242, 242, 242]);
+}
+
+/// The same with the fill in a colour of its own (the progress of the song wears the accent).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_slider_in(pm: &mut Pixmap, fonts: &mut Fonts, s: f32, r: Rect4, frac: f32, sl: Slider, tip: (f32, f32), tip_text: &str, alpha: f32, ink: [u8; 3]) {
     let (x, w) = (r.0, r.2);
     let cy = r.1 + r.3 / 2.0;
     let th = sl.th.v;
@@ -213,7 +227,7 @@ pub(crate) fn draw_slider(pm: &mut Pixmap, fonts: &mut Fonts, s: f32, r: Rect4, 
     let fw = w * frac.clamp(0.0, 1.0);
     if fw > 0.3 {
         if let Some(p) = rrect(x * s, (cy - th / 2.0) * s, fw * s, th * s, 5.0 * s) {
-            fill(pm, &p, [242, 242, 242, (255.0 * alpha).round() as u8], None);
+            fill(pm, &p, [ink[0], ink[1], ink[2], (255.0 * alpha).round() as u8], None);
         }
     }
     if sl.knob_a.v > 0.01 {

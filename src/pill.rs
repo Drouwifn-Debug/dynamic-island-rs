@@ -90,6 +90,8 @@ pub struct Battery {
 
 pub struct Pill {
     pub opts: Options,
+    /// the colour of the equalizer
+    accent: [u8; 3],
     /// seconds since the start (only counts while the interface ticks): all the "until" times use it
     now: f64,
     shown: Mode,
@@ -137,6 +139,7 @@ impl Pill {
     pub fn new() -> Pill {
         Pill {
             opts: Options::default(),
+            accent: ACCENT,
             now: 0.0,
             shown: Mode::Idle,
             swap: 1.0,
@@ -170,6 +173,10 @@ impl Pill {
     pub fn set_options(&mut self, fonts: &mut Fonts, o: Options) {
         self.opts = o;
         self.refresh_text(fonts);
+    }
+
+    pub fn set_accent(&mut self, c: [u8; 3]) {
+        self.accent = c;
     }
 
     /// A song (or no song). Cheap to call again with the same data.
@@ -419,7 +426,7 @@ impl Pill {
         let (cxf, cyf) = (ix + w / 2.0, iy + 17.0 * s);
         let (ox, oy) = ((cxf - lw as f32 / 2.0).floor() as i32, (cyf - lh as f32 / 2.0).floor() as i32);
         let z = lerp(0.88, 1.0, ease_out(self.swap));
-        self.content(&mut layer, fonts, cxf - ox as f32, cyf - oy as f32, s, z, ca, ACCENT, cover);
+        self.content(&mut layer, fonts, cxf - ox as f32, cyf - oy as f32, s, z, ca, self.accent, cover);
         Some((layer, ox, oy))
     }
 

@@ -1,0 +1,835 @@
+//! The "Вид" tab: four cards of the same size — the theme of the glass, Liquid Glass (on / off, transparency, refraction),
+//! the accent colour and the texts of the pill.
+//!
+//! Platform independent: the tab holds the settings (`Look`), the rest of the island reads them after an event, the platform
+//! keeps them in settings.txt. The layout, the colours and the animations come from the PowerShell island.
+
+use crate::draw::*;
+use crate::pill::{IdleText, MusicText};
+use crate::text::Fonts;
+use crate::tween::{Ease, Tween, Tween4};
+use crate::widgets::*;
+use std::hash::{Hash, Hasher};
+use tiny_skia::*;
+
+pub const W: f32 = 608.0;
+pub const H: f32 = 436.0;
+
+// Segoe UI as WPF lays it out
+const ASC: f32 = 1.079;
+const LINE: f32 = 1.33;
+
+/// The themes of the glass: the key in the settings file, the name, the colour (`None` = follows the cover / the accent).
+pub const THEMES: [(&str, &str, Option<[u8; 3]>); 15] = [
+    ("auto", "Авто", None),
+    ("graphite", "Графит", Some([170, 170, 184])),
+    ("ocean", "Океан", Some([20, 120, 255])),
+    ("sunset", "Закат", Some([255, 110, 50])),
+    ("forest", "Лес", Some([40, 190, 105])),
+    ("violet", "Фиалка", Some([150, 85, 245])),
+    ("rose", "Роза", Some([255, 60, 125])),
+    ("mint", "Мята", Some([60, 215, 185])),
+    ("ice", "Лёд", Some([140, 205, 255])),
+    ("sand", "Песок", Some([214, 184, 138])),
+    ("lava", "Лава", Some([240, 72, 48])),
+    ("night", "Ночь", Some([72, 84, 170])),
+    ("gold", "Золото", Some([232, 184, 70])),
+    ("cherry", "Вишня", Some([200, 40, 80])),
+    ("lilac", "Сирень", Some([190, 160, 240])),
+];
+
+pub const ACCENTS: [[u8; 3]; 21] = [
+    [242, 242, 242], [160, 166, 178], [172, 142, 104], [16, 16, 18], [255, 69, 58], [196, 32, 64], [255, 127, 102],
+    [255, 159, 10], [234, 186, 72], [255, 214, 10], [178, 228, 60], [48, 209, 88], [62, 224, 190], [0, 168, 168],
+    [100, 210, 255], [10, 132, 255], [94, 92, 230], [191, 90, 242], [176, 162, 255], [228, 64, 204], [255, 55, 95],
+];
+
+const MUSIC: [(&str, &str, MusicText); 3] = [("title", "Название", MusicText::Title), ("artist", "Исполнитель", MusicText::Artist), ("both", "Исполнитель — название", MusicText::Both)];
+const IDLE: [(&str, &str, IdleText); 3] = [("hover", "Пусто", IdleText::Hover), ("clock", "Часы", IdleText::Clock), ("date", "Дата", IdleText::Date)];
+
+// ---- layout, from the top left corner of the section ----
+const CARD_W: f32 = 298.0;
+const CARD_H: f32 = 212.0;
+const GAP: f32 = 12.0;
+/// width inside a card (border and padding are taken off)
+const IN_W: f32 = 260.0;
+/// from the top of a card to the space under its title, and the height of that space
+const BODY_Y: f32 = 15.0 + 10.5 * LINE + 8.0;
+const BODY_H: f32 = CARD_H - 15.0 - BODY_Y;
+
+const fn card(i: usize) -> (f32, f32) {
+    ((i % 2) as f32 * (CARD_W + GAP), (i / 2) as f32 * (CARD_H + GAP))
+}
+
+/// theme chips: three columns, five rows
+const CHIP_H: f32 = 8.0 + 11.0 * LINE;
+const THEME_TOP: f32 = BODY_Y + (BODY_H - 5.0 * (CHIP_H + 6.0)) / 2.0;
+
+fn theme_rect(i: usize) -> Rect4 {
+    let (cx, cy) = card(0);
+    let col = IN_W / 3.0;
+    (cx + 19.0 + (i % 3) as f32 * col, cy + THEME_TOP + (i / 3) as f32 * (CHIP_H + 6.0), col - 6.0, CHIP_H)
+}
+
+/// the card of the glass: the switch line, then twice a label and a slider
+const ROW_TXT: f32 = 11.5 * LINE;
+const GLASS_H: f32 = 23.0 + 12.0 + ROW_TXT + 8.0 + 28.0 + 10.0 + ROW_TXT + 8.0 + 28.0;
+const GLASS_TOP: f32 = BODY_Y + (BODY_H - GLASS_H) / 2.0;
+const SL_W: f32 = 258.0;
+
+fn glass_x() -> f32 {
+    card(1).0 + 19.0
+}
+fn switch_rect() -> Rect4 {
+    (glass_x() + IN_W - 40.0, card(1).1 + GLASS_TOP, 40.0, 23.0)
+}
+/// `0` = transparency, `1` = refraction
+fn slider_rect(k: usize) -> Rect4 {
+    let y = card(1).1 + GLASS_TOP + 23.0 + 12.0 + ROW_TXT + 8.0 + k as f32 * (28.0 + 10.0 + ROW_TXT + 8.0);
+    (glass_x(), y, SL_W, 28.0)
+}
+
+/// the dots of the accent colour: seven in a row
+const DOTS_H: f32 = 3.0 * 33.0;
+const ACC_H: f32 = DOTS_H + 8.0 + 8.0 + 7.0 + 10.5 * LINE;
+const ACC_TOP: f32 = BODY_Y + (BODY_H - ACC_H) / 2.0;
+
+fn dot_rect(i: usize) -> Rect4 {
+    let (cx, cy) = card(2);
+    (cx + 19.0 + (i % 7) as f32 * 33.0, cy + ACC_TOP + (i / 7) as f32 * 33.0, 24.0, 24.0)
+}
+
+const PILL_LABEL: f32 = 11.0 * LINE;
+const PILL_CHIP_H: f32 = 10.0 + 11.5 * LINE;
+
+/// Where the chips of the pill texts are: they wrap, so the widths of the words are needed.
+#[derive(Clone, Copy, Default)]
+struct PillLayout {
+    label1: f32,
+    label2: f32,
+    music: [Rect4; 3],
+    idle: [Rect4; 3],
+}
+
+/// Chips one after another, wrapping at the width of the card. Returns the height of all lines.
+fn wrap(widths: &[f32; 3], x0: f32, y0: f32, out: &mut [Rect4; 3]) -> f32 {
+    let (mut x, mut y) = (0.0f32, 0.0f32);
+    for (i, &w) in widths.iter().enumerate() {
+        if x > 0.0 && x + w + 6.0 > IN_W + 0.5 {
+            x = 0.0;
+            y += PILL_CHIP_H + 6.0;
+        }
+        out[i] = (x0 + x, y0 + y, w, PILL_CHIP_H);
+        x += w + 6.0;
+    }
+    y + PILL_CHIP_H + 6.0
+}
+
+/// The settings of the look.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    pub theme: usize,
+    pub accent: [u8; 3],
+    pub glass: bool,
+    /// transparency of the glass, percent
+    pub alpha: u8,
+    /// how strongly the edge of the glass bends the picture behind it, percent; 0 = plain frosted glass
+    pub refract: u8,
+    pub music_text: MusicText,
+    pub idle_text: IdleText,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look { theme: 0, accent: ACCENTS[0], glass: true, alpha: 55, refract: 85, music_text: MusicText::Title, idle_text: IdleText::Hover }
+    }
+}
+
+impl Look {
+    /// Reads the settings (the same names as the config of the PowerShell version). What is missing or broken keeps its default.
+    pub fn parse(get: impl Fn(&str) -> Option<String>) -> Look {
+        let mut l = Look::default();
+        if let Some(v) = get("theme") {
+            l.theme = THEMES.iter().position(|t| t.0 == v).unwrap_or(0);
+        }
+        if let Some(v) = get("accent") {
+            let c: Vec<u8> = v.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            if c.len() == 3 {
+                l.accent = [c[0], c[1], c[2]];
+            }
+        }
+        if let Some(v) = get("glass") {
+            l.glass = v != "0";
+        }
+        let percent = |v: Option<String>, d: u8| v.and_then(|v| v.parse::<i64>().ok()).map(|n| n.clamp(0, 100) as u8).unwrap_or(d);
+        l.alpha = percent(get("glassAlpha"), l.alpha);
+        l.refract = percent(get("glassRefract"), l.refract);
+        if let Some(v) = get("pillMusic") {
+            l.music_text = MUSIC.iter().find(|m| m.0 == v).map(|m| m.2).unwrap_or(l.music_text);
+        }
+        if let Some(v) = get("pillIdle") {
+            l.idle_text = IDLE.iter().find(|m| m.0 == v).map(|m| m.2).unwrap_or(l.idle_text);
+        }
+        l
+    }
+
+    /// The settings as `name, value` pairs for the file.
+    pub fn pairs(&self) -> Vec<(&'static str, String)> {
+        let [r, g, b] = self.accent;
+        vec![
+            ("theme", THEMES[self.theme].0.to_string()),
+            ("accent", format!("{r},{g},{b}")),
+            ("glass", if self.glass { "1" } else { "0" }.to_string()),
+            ("glassAlpha", self.alpha.to_string()),
+            ("glassRefract", self.refract.to_string()),
+            ("pillMusic", MUSIC.iter().find(|m| m.2 == self.music_text).map(|m| m.0).unwrap_or("title").to_string()),
+            ("pillIdle", IDLE.iter().find(|m| m.2 == self.idle_text).map(|m| m.0).unwrap_or("hover").to_string()),
+        ]
+    }
+
+    /// The colour of the chosen theme (`None` for "Авто").
+    pub fn theme_color(&self) -> Option<[u8; 3]> {
+        THEMES[self.theme].2
+    }
+}
+
+/// What the pointer is over in this tab.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LookHit {
+    Theme(usize),
+    Switch,
+    /// `0` = transparency, `1` = refraction
+    Slider(usize),
+    Dot(usize),
+    Music(usize),
+    Idle(usize),
+}
+
+/// What the rest of the island has to do after a change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LookEvent {
+    /// the colour of the glass changed: move there in this many seconds
+    Tint(f32),
+    /// the glass was switched on or off
+    Glass,
+    /// the strength of the lens changed
+    Refract,
+    /// the texts of the pill changed
+    Pill,
+    /// the settings file has to be written
+    Save,
+}
+
+pub struct LookView {
+    pub look: Look,
+    events: Vec<LookEvent>,
+    pill: PillLayout,
+
+    themes: [Btn; 15],
+    dots: [Btn; 21],
+    chips: [Btn; 6],
+    /// how "chosen" a chip looks: the themes, then the three music chips, then the three rest chips
+    theme_sel: [Tween; 15],
+    chip_sel: [Tween; 6],
+    knob_x: Tween,
+    track: Tween,
+    sw_hov: Tween,
+    sw_over: bool,
+    sl: [Slider; 2],
+    /// where the fill of a slider is drawn (it glides after the wheel)
+    shown: [Tween; 2],
+    tip: [(f32, f32); 2],
+    drag: Option<usize>,
+    accent: Tween4,
+    /// seconds since the chips of the themes started to pop in (only the first time the tab is seen)
+    pop: f32,
+    popped: bool,
+}
+
+fn rgba(c: [u8; 3]) -> [f32; 4] {
+    [c[0] as f32, c[1] as f32, c[2] as f32, 255.0]
+}
+
+fn inside(r: Rect4, x: f32, y: f32) -> bool {
+    x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+fn q(v: f32) -> i32 {
+    (v * 512.0).round() as i32
+}
+
+/// when the last chip of the themes has arrived
+const POP_END: f32 = 0.42 + 0.32;
+
+impl Default for LookView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LookView {
+    pub fn new() -> LookView {
+        let mut v = LookView {
+            look: Look::default(),
+            events: Vec::new(),
+            pill: PillLayout::default(),
+            themes: [Btn::new(); 15],
+            dots: [Btn::new(); 21],
+            chips: [Btn::new(); 6],
+            theme_sel: [Tween::new(0.0); 15],
+            chip_sel: [Tween::new(0.0); 6],
+            knob_x: Tween::new(0.0),
+            track: Tween::new(0.0),
+            sw_hov: Tween::new(0.0),
+            sw_over: false,
+            sl: [Slider::new(); 2],
+            shown: [Tween::new(0.0); 2],
+            tip: [(0.0, 0.0); 2],
+            drag: None,
+            accent: Tween4::new(rgba(ACCENTS[0])),
+            pop: 0.0,
+            popped: false,
+        };
+        v.snap();
+        v
+    }
+
+    /// The settings from the file.
+    pub fn load(&mut self, look: Look) {
+        self.look = look;
+        self.snap();
+    }
+
+    /// Every control shows the settings at once.
+    fn snap(&mut self) {
+        let l = self.look;
+        for (i, t) in self.theme_sel.iter_mut().enumerate() {
+            t.set(if i == l.theme { 1.0 } else { 0.0 });
+        }
+        for i in 0..3 {
+            self.chip_sel[i].set(if MUSIC[i].2 == l.music_text { 1.0 } else { 0.0 });
+            self.chip_sel[3 + i].set(if IDLE[i].2 == l.idle_text { 1.0 } else { 0.0 });
+        }
+        self.knob_x.set(if l.glass { 17.0 } else { 0.0 });
+        self.track.set(if l.glass { 1.0 } else { 0.0 });
+        self.shown[0].set(l.alpha as f32 / 100.0);
+        self.shown[1].set(l.refract as f32 / 100.0);
+        self.accent.set(rgba(l.accent));
+    }
+
+    /// The places of the chips that depend on the width of the words.
+    pub fn prepare(&mut self, fonts: &mut Fonts) {
+        let mut mw = [0.0f32; 3];
+        let mut iw = [0.0f32; 3];
+        for i in 0..3 {
+            mw[i] = fonts.measure(MUSIC[i].1, 11.5, true) + 22.0;
+            iw[i] = fonts.measure(IDLE[i].1, 11.5, true) + 22.0;
+        }
+        let (cx, cy) = card(3);
+        let x = cx + 19.0;
+        let mut p = PillLayout::default();
+        // the height first (to put the whole block in the middle), then the places
+        let h1 = wrap(&mw, 0.0, 0.0, &mut p.music);
+        let h2 = wrap(&iw, 0.0, 0.0, &mut p.idle);
+        let total = PILL_LABEL + 6.0 + h1 + 2.0 + PILL_LABEL + 6.0 + h2;
+        let top = cy + BODY_Y + (BODY_H - total) / 2.0;
+        p.label1 = top;
+        wrap(&mw, x, top + PILL_LABEL + 6.0, &mut p.music);
+        p.label2 = top + PILL_LABEL + 6.0 + h1 + 2.0;
+        wrap(&iw, x, p.label2 + PILL_LABEL + 6.0, &mut p.idle);
+        self.pill = p;
+    }
+
+    /// The tab is shown.
+    pub fn enter(&mut self) {
+        if !self.popped {
+            self.popped = true;
+            self.pop = 0.0;
+        }
+    }
+
+    /// The tab is left (or the panel closes): nothing stays pressed or hovered.
+    pub fn leave(&mut self) {
+        self.release();
+        self.themes = [Btn::new(); 15];
+        self.dots = [Btn::new(); 21];
+        self.chips = [Btn::new(); 6];
+        self.sl = [Slider::new(); 2];
+        self.sw_over = false;
+        self.sw_hov.set(0.0);
+        self.pop = POP_END;
+        self.snap();
+    }
+
+    pub fn take_events(&mut self) -> Vec<LookEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    fn enabled(&self, _slider: usize) -> bool {
+        self.look.glass
+    }
+
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<LookHit> {
+        for i in 0..15 {
+            if inside(theme_rect(i), x, y) {
+                return Some(LookHit::Theme(i));
+            }
+        }
+        if inside(switch_rect(), x, y) {
+            return Some(LookHit::Switch);
+        }
+        for k in 0..2 {
+            if self.enabled(k) && inside(slider_rect(k), x, y) {
+                return Some(LookHit::Slider(k));
+            }
+        }
+        for i in 0..21 {
+            if inside(dot_rect(i), x, y) {
+                return Some(LookHit::Dot(i));
+            }
+        }
+        for i in 0..3 {
+            if inside(self.pill.music[i], x, y) {
+                return Some(LookHit::Music(i));
+            }
+            if inside(self.pill.idle[i], x, y) {
+                return Some(LookHit::Idle(i));
+            }
+        }
+        None
+    }
+
+    fn set_slider(&mut self, k: usize, f: f32, glide: bool) {
+        let f = f.clamp(0.0, 1.0);
+        let v = (f * 100.0).round() as u8;
+        if glide {
+            self.shown[k].go(f, 0.17, Ease::CubicOut);
+        } else {
+            self.shown[k].set(f);
+        }
+        let old = if k == 0 { &mut self.look.alpha } else { &mut self.look.refract };
+        if *old == v {
+            return;
+        }
+        *old = v;
+        self.events.push(if k == 0 { LookEvent::Tint(0.09) } else { LookEvent::Refract });
+    }
+
+    /// The pointer on a slider: the place of the bubble.
+    fn place_tip(&mut self, k: usize, x: f32) {
+        let r = slider_rect(k);
+        let dx = x - r.0;
+        self.tip[k] = ((dx - 25.0).clamp(0.0, r.2 - 50.0), (dx / r.2).clamp(0.0, 1.0));
+    }
+
+    /// The button of the mouse goes down (`x` = place in the section).
+    pub fn press(&mut self, h: LookHit, x: f32) {
+        if let LookHit::Slider(k) = h {
+            self.drag = Some(k);
+            self.drag_to(x);
+        }
+    }
+
+    pub fn drag_to(&mut self, x: f32) {
+        if let Some(k) = self.drag {
+            let r = slider_rect(k);
+            self.place_tip(k, x);
+            self.set_slider(k, (x - r.0) / r.2, false);
+        }
+    }
+
+    pub fn release(&mut self) {
+        if self.drag.take().is_some() {
+            self.events.push(LookEvent::Save);
+        }
+    }
+
+    /// The button went up over the same thing it went down on.
+    pub fn click(&mut self, h: LookHit) {
+        let ease = Ease::CubicOut;
+        match h {
+            LookHit::Theme(i) if i < 15 => {
+                self.look.theme = i;
+                for (k, t) in self.theme_sel.iter_mut().enumerate() {
+                    t.go(if k == i { 1.0 } else { 0.0 }, 0.26, ease);
+                }
+                self.events.extend([LookEvent::Tint(0.34), LookEvent::Save]);
+            }
+            LookHit::Switch => {
+                let on = !self.look.glass;
+                self.look.glass = on;
+                if on {
+                    self.track.go(1.0, 0.22, Ease::Linear);
+                    self.knob_x.go(17.0, 0.24, Ease::BackOut(0.55));
+                } else {
+                    self.track.go(0.0, 0.26, Ease::Linear);
+                    self.knob_x.go(0.0, 0.26, Ease::Linear);
+                }
+                self.events.extend([LookEvent::Glass, LookEvent::Save]);
+            }
+            LookHit::Dot(i) if i < 21 => {
+                self.look.accent = ACCENTS[i];
+                self.accent.go(rgba(ACCENTS[i]), 0.32, ease);
+                self.events.extend([LookEvent::Tint(0.32), LookEvent::Save]);
+            }
+            LookHit::Music(i) if i < 3 => {
+                self.look.music_text = MUSIC[i].2;
+                for k in 0..3 {
+                    self.chip_sel[k].go(if k == i { 1.0 } else { 0.0 }, 0.26, ease);
+                }
+                self.events.extend([LookEvent::Pill, LookEvent::Save]);
+            }
+            LookHit::Idle(i) if i < 3 => {
+                self.look.idle_text = IDLE[i].2;
+                for k in 0..3 {
+                    self.chip_sel[3 + k].go(if k == i { 1.0 } else { 0.0 }, 0.26, ease);
+                }
+                self.events.extend([LookEvent::Pill, LookEvent::Save]);
+            }
+            _ => {}
+        }
+    }
+
+    /// The wheel over a slider moves it by 5 % a notch. `false` = the wheel is not used here.
+    pub fn wheel(&mut self, x: f32, y: f32, notches: f32) -> bool {
+        for k in 0..2 {
+            if self.enabled(k) && inside(slider_rect(k), x, y) {
+                let v = if k == 0 { self.look.alpha } else { self.look.refract };
+                self.set_slider(k, v as f32 / 100.0 + 0.05 * notches, true);
+                self.events.push(LookEvent::Save);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Moves the animations. `pointer` = place in the section. Returns true while something moves.
+    pub fn step(&mut self, dt: f32, pointer: Option<(f32, f32)>, hover: Option<LookHit>, down: Option<LookHit>) -> bool {
+        let mut busy = false;
+        let held = |h: LookHit| (hover == Some(h), hover == Some(h) && down == Some(h));
+        for (i, b) in self.themes.iter_mut().enumerate() {
+            let (o, p) = held(LookHit::Theme(i));
+            b.update(Kind::Ico, o, p);
+            busy |= b.step(dt);
+        }
+        for (i, b) in self.dots.iter_mut().enumerate() {
+            let (o, p) = held(LookHit::Dot(i));
+            b.update(Kind::Dot, o, p);
+            busy |= b.step(dt);
+        }
+        for (i, b) in self.chips.iter_mut().enumerate() {
+            let (o, p) = held(if i < 3 { LookHit::Music(i) } else { LookHit::Idle(i - 3) });
+            b.update(Kind::Ico, o, p);
+            busy |= b.step(dt);
+        }
+        let over = hover == Some(LookHit::Switch);
+        if over != self.sw_over {
+            self.sw_over = over;
+            self.sw_hov.go(if over { 0.13 } else { 0.0 }, if over { 0.16 } else { 0.30 }, Ease::Linear);
+        }
+        for k in 0..2 {
+            let drag = self.drag == Some(k);
+            let over = hover == Some(LookHit::Slider(k));
+            self.sl[k].update(over, drag, false);
+            if over && !drag {
+                if let Some((x, _)) = pointer {
+                    self.place_tip(k, x);
+                }
+            }
+            busy |= self.sl[k].step(dt);
+            busy |= self.shown[k].step(dt);
+        }
+        for t in self.theme_sel.iter_mut().chain(self.chip_sel.iter_mut()) {
+            busy |= t.step(dt);
+        }
+        busy |= self.knob_x.step(dt);
+        busy |= self.track.step(dt);
+        busy |= self.sw_hov.step(dt);
+        busy |= self.accent.step(dt);
+        if self.popped && self.pop < POP_END {
+            self.pop += dt;
+            busy = true;
+        }
+        busy
+    }
+
+    /// What the tab looks like.
+    pub fn key(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for b in self.themes.iter().chain(&self.dots).chain(&self.chips) {
+            (q(b.hov.v), q(b.sc.v)).hash(&mut h);
+        }
+        for t in self.theme_sel.iter().chain(&self.chip_sel) {
+            q(t.v).hash(&mut h);
+        }
+        for k in 0..2 {
+            let sl = &self.sl[k];
+            (q(sl.th.v), q(sl.knob_a.v), q(sl.knob_s.v), q(sl.tip_a.v), q(self.shown[k].v)).hash(&mut h);
+            (q(self.tip[k].0 / 8.0), (self.tip[k].1 * 100.0) as i32).hash(&mut h);
+        }
+        (q(self.knob_x.v), q(self.track.v), q(self.sw_hov.v), q(self.pop)).hash(&mut h);
+        self.accent.value().map(|v| v.round() as i32).hash(&mut h);
+        (self.look.theme, self.look.accent, self.look.glass, self.look.alpha, self.look.refract).hash(&mut h);
+        h.finish()
+    }
+
+    // ------------------------------------------------------------------ drawing
+
+    pub fn draw(&self, fonts: &mut Fonts, s: f32) -> Pixmap {
+        let mut pm = Pixmap::new((W * s).round() as u32, (H * s).round() as u32).expect("pixmap");
+        for (i, title) in ["ТЕМА СТЕКЛА", "LIQUID GLASS", "АКЦЕНТНЫЙ ЦВЕТ", "ТЕКСТ ПИЛЮЛИ"].iter().enumerate() {
+            let (x, y) = card(i);
+            if let Some(p) = rrect(x * s, y * s, CARD_W * s, CARD_H * s, 22.0 * s) {
+                fill(&mut pm, &p, white(0.078), None);
+            }
+            if let Some(p) = rrect((x + 0.5) * s, (y + 0.5) * s, (CARD_W - 1.0) * s, (CARD_H - 1.0) * s, 21.5 * s) {
+                stroke(&mut pm, &p, white(0.11), 1.0 * s, false, None);
+            }
+            fonts.draw(&mut pm, title, (x + 19.0) * s, (y + 15.0 + ASC * 10.5) * s, 10.5 * s, white(0.5), true);
+        }
+        self.draw_themes(&mut pm, fonts, s);
+        self.draw_accent(&mut pm, fonts, s);
+        self.draw_pill(&mut pm, fonts, s);
+        // the glass card is last: the bubble of a slider lies over everything
+        self.draw_glass(&mut pm, fonts, s);
+        pm
+    }
+
+    /// A chip: a pale plate that turns white (and its text dark) when it is chosen.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_chip(pm: &mut Pixmap, fonts: &mut Fonts, s: f32, r: Rect4, b: Btn, sel: f32, alpha: f32, dy: f32, text: &str, px: f32, dot: Option<Option<[u8; 3]>>) {
+        let k = b.sc.v;
+        let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0 + dy);
+        let sel = sel.clamp(0.0, 1.0);
+        let mix = |a: f32, z: f32| (a + (z - a) * sel).round().clamp(0.0, 255.0) as u8;
+        let fade = |v: u8| (v as f32 * alpha).round() as u8;
+        let path = rrect((cx - r.2 * k / 2.0) * s, (cy - r.3 * k / 2.0) * s, r.2 * k * s, r.3 * k * s, 12.0 * k * s);
+        if let Some(p) = &path {
+            fill(pm, p, [mix(255.0, 242.0), mix(255.0, 242.0), mix(255.0, 242.0), fade(mix(34.0, 255.0))], None);
+            if b.hov.v > 0.003 {
+                fill(pm, p, white(b.hov.v * alpha), None);
+            }
+        }
+        let col = [mix(255.0, 16.0), mix(255.0, 16.0), mix(255.0, 20.0), fade(255)];
+        let room = r.2 - 12.0 - if dot.is_some() { 16.0 } else { 0.0 };
+        let text = fonts.fit(text, px, true, room);
+        let tw = fonts.measure(&text, px, true);
+        let w = tw + if dot.is_some() { 16.0 } else { 0.0 };
+        // from the middle of the chip, everything grows with it
+        let at = |v: f32| (cx + (v - w / 2.0) * k) * s;
+        let mut tx = 0.0;
+        if let Some(colour) = dot {
+            if let Some(p) = PathBuilder::from_circle(at(5.0), cy * s, 5.0 * k * s) {
+                match colour {
+                    Some(c) => fill(pm, &p, [c[0], c[1], c[2], fade(255)], None),
+                    None => {
+                        let stop = |o: f32, c: [u8; 3]| GradientStop::new(o, Color::from_rgba8(c[0], c[1], c[2], fade(255)));
+                        let stops = vec![stop(0.0, [124, 196, 255]), stop(0.5, [191, 90, 242]), stop(1.0, [255, 159, 10])];
+                        let d = 5.0 * k * s;
+                        let (a, z) = (Point::from_xy(at(5.0) - d, cy * s - d), Point::from_xy(at(5.0) + d, cy * s + d));
+                        if let Some(sh) = LinearGradient::new(a, z, stops, SpreadMode::Pad, Transform::identity()) {
+                            fill_shader(pm, &p, sh, None);
+                        }
+                    }
+                }
+            }
+            tx = 16.0;
+        }
+        fonts.draw(pm, &text, at(tx), (cy + (ASC - LINE / 2.0) * px * k) * s, px * k * s, col, true);
+    }
+
+    fn draw_themes(&self, pm: &mut Pixmap, fonts: &mut Fonts, s: f32) {
+        for (i, (_, name, colour)) in THEMES.iter().enumerate() {
+            // the chips pop in one after another the first time
+            let t = if self.popped { ((self.pop - (0.034 * i as f32).min(0.42)) / 0.32).clamp(0.0, 1.0) } else { 1.0 };
+            if t <= 0.0 {
+                continue;
+            }
+            let dy = 6.0 * (1.0 - Ease::CubicOut.at(t));
+            Self::draw_chip(pm, fonts, s, theme_rect(i), self.themes[i], self.theme_sel[i].v, t, dy, name, 11.0, Some(*colour));
+        }
+    }
+
+    fn draw_glass(&self, pm: &mut Pixmap, fonts: &mut Fonts, s: f32) {
+        let x = glass_x();
+        let top = card(1).1 + GLASS_TOP;
+        let base = |line_top: f32| (line_top + ASC * 11.5) * s;
+        fonts.draw(pm, "Жидкое стекло", x * s, base(top + (23.0 - ROW_TXT) / 2.0), 11.5 * s, white(0.92), false);
+
+        // ---- the switch
+        let r = switch_rect();
+        let on = self.track.v.clamp(0.0, 1.0);
+        let mix = |a: f32, z: f32| (a + (z - a) * on).round() as u8;
+        if let Some(p) = rrect(r.0 * s, r.1 * s, r.2 * s, r.3 * s, 11.5 * s) {
+            fill(pm, &p, [mix(255.0, 48.0), mix(255.0, 209.0), mix(255.0, 88.0), mix(51.0, 255.0)], None);
+        }
+        circle(pm, (r.0 + 3.0 + 8.5 + self.knob_x.v) * s, (r.1 + 11.5) * s, 8.5 * s, white(0.96));
+        if self.sw_hov.v > 0.003 {
+            if let Some(p) = rrect(r.0 * s, r.1 * s, r.2 * s, r.3 * s, 11.5 * s) {
+                fill(pm, &p, white(self.sw_hov.v), None);
+            }
+        }
+
+        // ---- the sliders (pale while the glass is off)
+        for (k, label) in ["Прозрачность", "Преломление"].iter().enumerate() {
+            let a = if self.enabled(k) { 1.0 } else { 0.4 };
+            let r = slider_rect(k);
+            fonts.draw(pm, label, x * s, base(r.1 - 8.0 - ROW_TXT), 11.5 * s, white(0.92), false);
+            let tip = format!("{}%", (self.tip[k].1 * 100.0).round() as i32);
+            draw_slider(pm, fonts, s, r, self.shown[k].v, self.sl[k], self.tip[k], &tip, a);
+        }
+    }
+
+    fn draw_accent(&self, pm: &mut Pixmap, fonts: &mut Fonts, s: f32) {
+        for (i, c) in ACCENTS.iter().enumerate() {
+            let r = dot_rect(i);
+            let b = self.dots[i];
+            let k = b.sc.v;
+            let (cx, cy) = (r.0 + 12.0, r.1 + 12.0);
+            let ring = |pm: &mut Pixmap, width: f32, a: f32| {
+                let side = (32.0 - width) * k;
+                if let Some(p) = rrect((cx - side / 2.0) * s, (cy - side / 2.0) * s, side * s, side * s, 15.0 * k * s) {
+                    stroke(pm, &p, white(a), width * k * s, false, None);
+                }
+            };
+            if *c == self.look.accent {
+                ring(pm, 1.6, 0.95);
+            }
+            if b.hov.v > 0.003 {
+                ring(pm, 1.2, 0.6 * b.hov.v);
+            }
+            circle(pm, cx * s, cy * s, 12.0 * k * s, [c[0], c[1], c[2], 255]);
+            if let Some(p) = PathBuilder::from_circle(cx * s, cy * s, 11.5 * k * s) {
+                stroke(pm, &p, white(0.28), 1.0 * k * s, false, None);
+            }
+        }
+        let (x, y) = (card(2).0 + 19.0, card(2).1 + ACC_TOP + DOTS_H + 8.0);
+        let c = self.accent.value().map(|v| v.round().clamp(0.0, 255.0) as u8);
+        if let Some(p) = rrect(x * s, y * s, IN_W * s, 8.0 * s, 4.0 * s) {
+            fill(pm, &p, [c[0], c[1], c[2], 255], None);
+        }
+        let t = fonts.fit("Цвет эквалайзера, прогресса и подсветки", 10.5, false, IN_W);
+        fonts.draw(pm, &t, x * s, (y + 8.0 + 7.0 + ASC * 10.5) * s, 10.5 * s, white(0.44), false);
+    }
+
+    fn draw_pill(&self, pm: &mut Pixmap, fonts: &mut Fonts, s: f32) {
+        let x = card(3).0 + 19.0;
+        for (top, text) in [(self.pill.label1, "Когда играет музыка"), (self.pill.label2, "В покое")] {
+            fonts.draw(pm, text, x * s, (top + ASC * 11.0) * s, 11.0 * s, white(0.627), false);
+        }
+        for i in 0..3 {
+            Self::draw_chip(pm, fonts, s, self.pill.music[i], self.chips[i], self.chip_sel[i].v, 1.0, 0.0, MUSIC[i].1, 11.5, None);
+            Self::draw_chip(pm, fonts, s, self.pill.idle[i], self.chips[3 + i], self.chip_sel[3 + i].v, 1.0, 0.0, IDLE[i].1, 11.5, None);
+        }
+    }
+
+    // ------------------------------------------------------------------ places for tests and the preview
+
+    pub fn theme_at(i: usize) -> (f32, f32) {
+        middle(theme_rect(i))
+    }
+    pub fn switch_at() -> (f32, f32) {
+        middle(switch_rect())
+    }
+    pub fn slider_at(k: usize, f: f32) -> (f32, f32) {
+        let r = slider_rect(k);
+        (r.0 + r.2 * f, r.1 + r.3 / 2.0)
+    }
+    pub fn dot_at(i: usize) -> (f32, f32) {
+        middle(dot_rect(i))
+    }
+    pub fn music_at(&self, i: usize) -> (f32, f32) {
+        middle(self.pill.music[i])
+    }
+    pub fn idle_at(&self, i: usize) -> (f32, f32) {
+        middle(self.pill.idle[i])
+    }
+}
+
+fn middle(r: Rect4) -> (f32, f32) {
+    (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_fonts() -> Option<Fonts> {
+        let data = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").ok()?;
+        Fonts::from_data(vec![data.clone()], vec![data])
+    }
+
+    #[test]
+    fn settings_survive_the_file_and_broken_values_keep_defaults() {
+        let l = Look { theme: 5, accent: [10, 132, 255], glass: false, alpha: 20, refract: 0, music_text: MusicText::Both, idle_text: IdleText::Date };
+        let p = l.pairs();
+        assert_eq!(Look::parse(|n| p.iter().find(|x| x.0 == n).map(|x| x.1.clone())), l);
+        assert_eq!(Look::parse(|_| None), Look::default());
+        let bad = Look::parse(|n| Some(match n { "glassAlpha" => "500".into(), "glass" => "1".into(), _ => "???".to_string() }));
+        assert_eq!(bad, Look { alpha: 100, ..Look::default() });
+    }
+
+    #[test]
+    fn four_cards_fill_the_section_and_their_contents_stay_inside() {
+        let Some(mut f) = test_fonts() else { return };
+        let mut v = LookView::new();
+        v.prepare(&mut f);
+        assert_eq!(card(3).0 + CARD_W, W);
+        assert_eq!(card(3).1 + CARD_H, H);
+        let within = |r: Rect4, i: usize| {
+            let (x, y) = card(i);
+            assert!(r.0 >= x + 19.0 && r.0 + r.2 <= x + 19.0 + IN_W + 0.01 && r.1 >= y + BODY_Y - 0.01 && r.1 + r.3 <= y + CARD_H - 14.0, "{r:?} in card {i}");
+        };
+        (0..15).for_each(|i| within(theme_rect(i), 0));
+        within(switch_rect(), 1);
+        (0..2).for_each(|k| within(slider_rect(k), 1));
+        (0..21).for_each(|i| within(dot_rect(i), 2));
+        (0..3).for_each(|i| {
+            within(v.pill.music[i], 3);
+            within(v.pill.idle[i], 3);
+        });
+    }
+
+    #[test]
+    fn clicks_change_the_settings_and_say_what_to_do() {
+        let Some(mut f) = test_fonts() else { return };
+        let mut v = LookView::new();
+        v.prepare(&mut f);
+        for (p, h) in [
+            (LookView::theme_at(2), LookHit::Theme(2)),
+            (LookView::switch_at(), LookHit::Switch),
+            (LookView::dot_at(15), LookHit::Dot(15)),
+            (v.music_at(2), LookHit::Music(2)),
+            (v.idle_at(1), LookHit::Idle(1)),
+        ] {
+            assert_eq!(v.hit_test(p.0, p.1), Some(h));
+            v.click(h);
+        }
+        assert_eq!(v.look, Look { theme: 2, accent: [10, 132, 255], glass: false, music_text: MusicText::Both, idle_text: IdleText::Clock, ..Look::default() });
+        assert_eq!(v.take_events().iter().filter(|e| **e == LookEvent::Save).count(), 5);
+        // the sliders sleep while the glass is off
+        let p = LookView::slider_at(0, 0.5);
+        assert_eq!(v.hit_test(p.0, p.1), None);
+        assert!(!v.wheel(p.0, p.1, 1.0));
+    }
+
+    #[test]
+    fn sliders_follow_the_mouse_and_the_wheel() {
+        let mut v = LookView::new();
+        let p = LookView::slider_at(0, 0.3);
+        v.press(LookHit::Slider(0), p.0);
+        assert_eq!(v.look.alpha, 30);
+        v.drag_to(-100.0);
+        assert_eq!(v.look.alpha, 0);
+        v.release();
+        assert!(v.take_events().contains(&LookEvent::Save));
+        let p = LookView::slider_at(1, 0.5);
+        assert!(v.wheel(p.0, p.1, -2.0));
+        assert_eq!(v.look.refract, 75);
+        assert_eq!(v.take_events(), vec![LookEvent::Refract, LookEvent::Save]);
+    }
+}
