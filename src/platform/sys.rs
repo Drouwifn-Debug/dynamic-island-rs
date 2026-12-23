@@ -102,7 +102,7 @@ fn cpu_name() -> String {
 /// (the virtual ones do not count).
 fn gpu_info() -> (String, f32) {
     unsafe {
-        let Some(k) = reg_open(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11cd-be10-08002be10318}") else { return (String::new(), 0.0) };
+        let Some(k) = reg_open(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}") else { return (String::new(), 0.0) };
         let (mut best, mut name, mut vram) = (-1.0f64, String::new(), 0.0f64);
         let mut i = 0u32;
         while i < 200 {

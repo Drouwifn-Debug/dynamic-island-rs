@@ -1295,7 +1295,7 @@ pub fn run() {
             *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, tx_ics, ics_due: None, hidden: false, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
         });
         tray_add(hwnd);
-        log(&format!("started: dpi scale {}, screen {}x{}", scale, screen.2, screen.3));
+        log(&format!("started v{}: dpi scale {}, screen {}x{}", env!("CARGO_PKG_VERSION"), scale, screen.2, screen.3));
         // the first picture
         ST.with(|c| {
             if let Some(st) = c.borrow_mut().as_mut() {

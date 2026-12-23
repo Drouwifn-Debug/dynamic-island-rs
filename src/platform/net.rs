@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, Sender};
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -66,10 +67,10 @@ impl Http {
     unsafe fn exchange(&self, req: *mut c_void, accept: &str) -> Result<Vec<u8>, String> {
         let hdr = wz(&format!("Accept: {}\r\n", accept));
         if WinHttpSendRequest(req, hdr.as_ptr(), u32::MAX, null(), 0, 0, 0) == 0 {
-            return Err("send failed".into());
+            return Err(format!("send failed (error {})", GetLastError()));
         }
         if WinHttpReceiveResponse(req, null_mut()) == 0 {
-            return Err("no answer".into());
+            return Err(format!("no answer (error {})", GetLastError()));
         }
         let mut code: u32 = 0;
         let mut size: u32 = 4;
