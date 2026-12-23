@@ -24,6 +24,8 @@ pub enum MediaMsg {
     Weather(WxResult),
     /// the found cities for its search card
     Cities(CityResult),
+    /// the calendar by link: the link that was asked for and the text of the file (None = not loaded)
+    Ics(String, Option<String>),
 }
 
 /// A tiny log file (%LOCALAPPDATA%\\DynamicIslandRs\\log.txt): the program has no console, so this is how errors can be seen.

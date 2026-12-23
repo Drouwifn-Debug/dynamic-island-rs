@@ -17,6 +17,11 @@ use crate::lyrics::{LyrRequest, LyrResult};
 use crate::lookview::{Look, LookEvent, LookHit, LookView};
 use crate::lyrview::LyrView;
 use crate::media::{Cmd, Cover, MediaState};
+use crate::field::FieldOut;
+use crate::ics::IcsEvent;
+use crate::moreview::{MoreEvent, MoreHit, MoreView, Prefs};
+use crate::timer::{Timer, TimerEvent};
+use crate::timerview::{TimerHit, TimerView};
 use crate::pill::{self, Battery, Clock, Pill};
 use crate::spring::Spring;
 use crate::soundview::{Master, MixCmd, MixItem, SndEvent, SndHit, SoundView};
@@ -51,6 +56,11 @@ const TAB_SND: usize = 4;
 const TAB_CLIP: usize = 5;
 const TAB_SITES: usize = 6;
 const TAB_LOOK: usize = 8;
+const TAB_MORE: usize = 9;
+/// not a tab of the bar: while a timer runs the open panel shows it instead of the tabs
+const TAB_TIMER: usize = 10;
+/// where "Обновления" leads until the island can update itself
+pub const UPDATES_URL: &str = "https://github.com/Drouwifn-Debug/dynamic-island-rs/actions";
 
 // Segoe UI as WPF lays it out: the line is 1.33 em high, the baseline 1.079 em below its top
 const ASC: f32 = 1.079;
@@ -127,6 +137,25 @@ pub enum Hit {
     Weather(WxHit),
     /// something in the "Вид" tab
     Look(LookHit),
+    /// something in the "Ещё" tab
+    More(MoreHit),
+    /// pause / stop of the running timer
+    Timer(TimerHit),
+}
+
+/// What only the platform can do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Request {
+    Autostart(bool),
+    /// the hotkey of `prefs()` has to be registered
+    Hotkey,
+    /// "hide over full screen" was switched
+    HideFull,
+    /// the calendar link of `prefs()` changed: download it
+    Ics,
+    Backup,
+    Restore,
+    Quit,
 }
 
 impl Hit {
@@ -313,6 +342,18 @@ pub struct App {
     look_save: bool,
     /// the grab of the screen behind the open panel, so that the glass can be made again when its settings change
     grab: Option<Grab>,
+    /// the tab "Ещё": the settings (the file has to be written), what only the platform can do
+    more: MoreView,
+    more_save: bool,
+    requests: Vec<Request>,
+    timer: Timer,
+    timer_view: TimerView,
+    /// what the pill shows of the timer: seconds, word in front, paused
+    timer_shown: (Option<u32>, &'static str, bool),
+    /// the tab to come back to after the timer screen
+    tab_before: usize,
+    /// opened by the hotkey: stays until the pointer has been on it
+    keep_open: bool,
     /// the lens has to be drawn again (not more often than every 40 ms while a slider is dragged)
     glass_stale: bool,
     glass_at: f32,
@@ -502,6 +543,10 @@ impl App {
         tab_a[TAB_MUSIC].set(1.0);
         let mut look = LookView::new();
         look.prepare(&mut fonts);
+        let mut more = MoreView::new();
+        more.prepare(&mut fonts);
+        let mut timer_view = TimerView::new();
+        timer_view.prepare(&mut fonts);
         let mut a = App {
             fonts,
             scale,
@@ -519,6 +564,14 @@ impl App {
             look,
             look_save: false,
             grab: None,
+            more,
+            more_save: false,
+            requests: Vec::new(),
+            timer: Timer::new(),
+            timer_view,
+            timer_shown: (None, "", false),
+            tab_before: TAB_MUSIC,
+            keep_open: false,
             glass_stale: false,
             glass_at: 0.0,
             mix_cmds: Vec::new(),
@@ -783,7 +836,7 @@ impl App {
 
     /// A text box has the keyboard: the platform has to give it to the island window (and take it back afterwards).
     pub fn keyboard_wanted(&self) -> bool {
-        self.phase == Phase::Open && ((self.tab == TAB_TODO && self.todo.wants_keyboard()) || (self.tab == TAB_CLIP && self.clip.wants_keyboard()) || (self.tab == TAB_SITES && self.sites.wants_keyboard()) || (self.tab == TAB_WEATHER && self.weather.wants_keyboard()))
+        self.phase == Phase::Open && ((self.tab == TAB_TODO && self.todo.wants_keyboard()) || (self.tab == TAB_CLIP && self.clip.wants_keyboard()) || (self.tab == TAB_SITES && self.sites.wants_keyboard()) || (self.tab == TAB_WEATHER && self.weather.wants_keyboard()) || (self.tab == TAB_MORE && self.more.field.has_focus()))
     }
 
     /// A key that is not a letter (Backspace, arrows, Enter, Ctrl+C ...).
@@ -791,7 +844,18 @@ impl App {
         if !self.keyboard_wanted() {
             return;
         }
-        if self.tab == TAB_CLIP {
+        if self.tab == TAB_MORE {
+            self.more.field.key(k, m);
+            for o in self.more.after_key() {
+                match o {
+                    FieldOut::Clip(t) => self.clip_out = Some(t),
+                    FieldOut::Release => self.more.field.set_focus(false),
+                    FieldOut::Submit => {}
+                }
+            }
+            self.apply_more();
+            self.dirty = true;
+        } else if self.tab == TAB_CLIP {
             self.clip.key_down(k, m);
             self.apply_clip();
         } else if self.tab == TAB_SITES {
@@ -811,7 +875,9 @@ impl App {
         if !self.keyboard_wanted() {
             return;
         }
-        if self.tab == TAB_CLIP {
+        if self.tab == TAB_MORE {
+            self.more.field.insert(s);
+        } else if self.tab == TAB_CLIP {
             self.clip.text(s);
         } else if self.tab == TAB_SITES {
             self.sites.text_input(s);
@@ -829,6 +895,7 @@ impl App {
         self.clip.blur();
         self.sites.blur();
         self.weather.blur();
+        self.more.field.set_focus(false);
         self.dirty = true;
     }
 
@@ -1231,6 +1298,173 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------ the tab "Ещё" and the timer
+
+    /// The settings of this tab from the settings file, once at the start.
+    pub fn load_more(&mut self, get: impl Fn(&str) -> Option<String>) {
+        self.more.load(Prefs::parse(get));
+        self.pill_prefs();
+    }
+
+    /// The settings file has to be written: `name, value` pairs.
+    pub fn take_more_save(&mut self) -> Option<Vec<(&'static str, String)>> {
+        if std::mem::take(&mut self.more_save) {
+            Some(self.more.prefs.pairs())
+        } else {
+            None
+        }
+    }
+
+    pub fn take_requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.requests)
+    }
+
+    pub fn prefs(&self) -> &Prefs {
+        &self.more.prefs
+    }
+
+    /// The tab "Ещё" (for tests and the preview).
+    pub fn more(&self) -> &MoreView {
+        &self.more
+    }
+
+    pub fn timer_view(&self) -> &TimerView {
+        &self.timer_view
+    }
+
+    pub fn timer(&self) -> &Timer {
+        &self.timer
+    }
+
+    /// Does the island start with Windows (the registry knows).
+    pub fn set_autostart(&mut self, on: bool) {
+        self.more.set_autostart(on);
+        self.dirty = true;
+    }
+
+    /// The hotkey could not be registered: another program has it.
+    pub fn set_hotkey_busy(&mut self, busy: bool) {
+        self.more.set_hotkey_busy(busy);
+        self.dirty = true;
+    }
+
+    /// The calendar by link: its events, or `None` when it could not be loaded.
+    pub fn ics_loaded(&mut self, events: Option<Vec<IcsEvent>>) {
+        if self.more.prefs.ics_url.is_empty() {
+            return;
+        }
+        match events {
+            Some(list) => {
+                self.more.set_info(&format!("Подключено. Событий на 45 дней вперёд: {}", list.len()), false);
+                self.todo.set_imported(list.into_iter().map(|e| (e.t, e.name, e.all_day)).collect());
+                self.apply_todo();
+            }
+            None => self.more.set_info("Не удалось загрузить календарь. Проверь ссылку и интернет", true),
+        }
+        self.dirty = true;
+    }
+
+    /// Opens the panel without a click on it (the tray, the hotkey): it stays until the pointer has been there.
+    pub fn show(&mut self) {
+        if self.phase == Phase::Collapsed {
+            self.keep_open = true;
+            self.request_open();
+        }
+    }
+
+    /// The hotkey: open, or close what is open.
+    pub fn toggle(&mut self) {
+        match self.phase {
+            Phase::Collapsed => self.show(),
+            Phase::Open | Phase::Opening => self.collapse(),
+            _ => {}
+        }
+    }
+
+    /// The parts of the pill follow the switches.
+    fn pill_prefs(&mut self) {
+        let p = &self.more.prefs;
+        let mut o = self.pill.opts;
+        o.equalizer = p.equalizer;
+        o.charge_alerts = p.charge;
+        o.hover_clock = p.hover_clock;
+        self.set_pill_options(o);
+    }
+
+    fn apply_more(&mut self) {
+        for e in self.more.take_events() {
+            match e {
+                MoreEvent::Start(secs) => {
+                    self.timer.start(secs);
+                    self.sync_timer();
+                    self.collapse();
+                }
+                MoreEvent::StartPomo => {
+                    self.timer.start_pomo();
+                    self.sync_timer();
+                    self.collapse();
+                }
+                MoreEvent::Backup => {
+                    self.requests.push(Request::Backup);
+                    self.collapse();
+                }
+                MoreEvent::Restore => {
+                    self.requests.push(Request::Restore);
+                    self.collapse();
+                }
+                MoreEvent::Quit => self.requests.push(Request::Quit),
+                MoreEvent::Update => {
+                    self.open_out = Some(UPDATES_URL.to_string());
+                    self.collapse();
+                }
+                MoreEvent::Autostart(on) => self.requests.push(Request::Autostart(on)),
+                MoreEvent::Pill => self.pill_prefs(),
+                MoreEvent::HideFull => self.requests.push(Request::HideFull),
+                MoreEvent::Hotkey => self.requests.push(Request::Hotkey),
+                MoreEvent::Ics => {
+                    // the events of the old link go at once
+                    self.todo.set_imported(Vec::new());
+                    self.apply_todo();
+                    self.requests.push(Request::Ics);
+                }
+                MoreEvent::Save => self.more_save = true,
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The pill, the big digits and the dots of the pomodoro follow the timer.
+    fn sync_timer(&mut self) {
+        let secs = self.timer.secs();
+        let shown = (secs, self.timer.prefix(), self.timer.paused());
+        self.more.set_rounds(self.timer.rounds());
+        if shown == self.timer_shown {
+            return;
+        }
+        self.timer_shown = shown;
+        self.pill.set_timer_prefix(shown.1);
+        self.pill.set_timer(secs);
+        if let Some(secs) = secs {
+            let (title, rest) = self.timer.title();
+            self.timer_view.set(secs, &title, rest, shown.2);
+        }
+        self.dirty = true;
+    }
+
+    fn step_timer(&mut self, dt: f32) {
+        if let Some(e) = self.timer.step(dt) {
+            if let TimerEvent::Done(text) = e {
+                self.sync_timer();
+                self.flash_done(text, 2.8);
+                self.beep = Some(false);
+                self.collapse();
+            }
+        }
+        if self.timer.running() || self.timer_shown.0.is_some() {
+            self.sync_timer();
+        }
+    }
+
     /// The picture behind the panel is there (for tests).
     pub fn has_glass(&self) -> bool {
         self.glass.is_some()
@@ -1301,6 +1535,11 @@ impl App {
         match self.down {
             Some(Hit::Prog) => self.drag_progress(),
             Some(Hit::Vol) => self.drag_volume(),
+            Some(Hit::More(_)) if self.more.dragging() => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.more.drag_to(&mut self.fonts, x);
+                }
+            }
             Some(Hit::Look(_)) if self.look.dragging() => {
                 if let Some((x, _)) = self.snd_local() {
                     self.look.drag_to(x);
@@ -1346,7 +1585,15 @@ impl App {
         self.pointer = Some((sx as f32, sy as f32));
         let h = self.hit();
         self.down = Some(h);
+        if self.tab == TAB_MORE && !matches!(h, Hit::More(_)) {
+            self.more.field.set_focus(false);
+        }
         match h {
+            Hit::More(mh) => {
+                if let Some((x, _)) = self.snd_local() {
+                    self.more.press(&mut self.fonts, Some(mh), x, false);
+                }
+            }
             Hit::Prog if self.media.active => self.drag_progress(),
             Hit::Vol => self.drag_volume(),
             Hit::Look(lh) => {
@@ -1398,6 +1645,7 @@ impl App {
         self.weather.release();
         self.look.release();
         self.apply_look();
+        self.more.release();
         if let Some(f) = self.drag_frac.take() {
             if self.media.duration_ms > 0 {
                 let ms = (f * self.media.duration_ms as f32) as u64;
@@ -1439,6 +1687,19 @@ impl App {
             Hit::Look(lh) => {
                 self.look.click(lh);
                 self.apply_look();
+            }
+            Hit::More(mh) => {
+                self.more.click(mh);
+                self.apply_more();
+            }
+            Hit::Timer(TimerHit::Pause) => {
+                self.timer.toggle_pause();
+                self.sync_timer();
+            }
+            Hit::Timer(TimerHit::Stop) => {
+                self.timer.stop();
+                self.sync_timer();
+                self.collapse();
             }
             Hit::Snd(sh) => {
                 self.snd.click(sh);
@@ -1538,6 +1799,7 @@ impl App {
                 self.sites.leave();
                 self.weather.leave();
                 self.look.leave();
+                self.more.leave();
                 self.apply_look();
                 self.phase = Phase::Closing;
                 self.t_phase = 0.0;
@@ -1653,6 +1915,11 @@ impl App {
         self.sync_glyph(false);
         self.btn = [Btn::new(); HV];
         self.sl = [Slider::new(); 2];
+        // a running timer takes the place of the tabs
+        if self.timer.running() {
+            self.tab_before = self.tab;
+            self.tab = TAB_TIMER;
+        }
         // the tab that was open last appears at once (no animation)
         self.snap_tab();
         self.sys_key = 0;
@@ -1670,9 +1937,10 @@ impl App {
 
     /// The tab that was open is open again (no animation): the plate under it, the colour of the labels, the contents.
     fn snap_tab(&mut self) {
-        let (x, w) = self.tabs[self.tab];
-        self.ind_x.set(x);
-        self.ind_w.set(w);
+        if let Some(&(x, w)) = self.tabs.get(self.tab) {
+            self.ind_x.set(x);
+            self.ind_w.set(w);
+        }
         for (i, t) in self.tab_a.iter_mut().enumerate() {
             t.set(if i == self.tab { 1.0 } else { 0.0 });
         }
@@ -1745,6 +2013,10 @@ impl App {
         if prev == TAB_WEATHER {
             self.down = None;
             self.weather.leave();
+        }
+        if prev == TAB_MORE {
+            self.down = None;
+            self.more.leave();
         }
         if prev == TAB_LOOK {
             self.down = None;
@@ -1836,6 +2108,12 @@ impl App {
         self.weather.leave();
         self.look.leave();
         self.apply_look();
+        self.more.leave();
+        self.timer_view.leave();
+        if self.tab == TAB_TIMER {
+            self.tab = self.tab_before;
+        }
+        self.keep_open = false;
         self.grab = None;
         self.glass_stale = false;
         self.dim = None;
@@ -1965,7 +2243,7 @@ impl App {
                 if self.tab == TAB_MUSIC && inside(self.lyr_rect(), x, y) {
                     return Hit::Lyr;
                 }
-                if y >= TAB_Y && y < TAB_Y + TAB_H {
+                if y >= TAB_Y && y < TAB_Y + TAB_H && self.tab != TAB_TIMER {
                     for (i, (tx, tw)) in self.tabs.iter().enumerate() {
                         if x >= *tx && x < tx + tw {
                             return Hit::Tab(i);
@@ -1974,6 +2252,16 @@ impl App {
                 }
                 // the rest belongs to the music tab
                 if self.tab != TAB_MUSIC {
+                    if self.tab == TAB_MORE {
+                        if let Some(h) = self.more.hit_test(x - SEC.0, y - SEC.1) {
+                            return Hit::More(h);
+                        }
+                    }
+                    if self.tab == TAB_TIMER {
+                        if let Some(h) = self.timer_view.hit_test(x - SEC.0, y - SEC.1) {
+                            return Hit::Timer(h);
+                        }
+                    }
                     if self.tab == TAB_LOOK {
                         if let Some(h) = self.look.hit_test(x - SEC.0, y - SEC.1) {
                             return Hit::Look(h);
@@ -2111,6 +2399,8 @@ impl App {
 
     /// Advances the animation; `cursor` is the polled screen position of the mouse. Returns true when the picture changed.
     pub fn tick(&mut self, dt: f32, cursor: Option<(i32, i32)>) -> bool {
+        // the timer counts real time, however rarely the island wakes
+        self.step_timer(dt.max(0.0));
         let dt = dt.clamp(0.0, 0.25);
         self.clock += dt;
         self.t_phase += dt;
@@ -2134,6 +2424,17 @@ impl App {
             }
         }
         busy |= self.lyr.tick(dt, self.position_ms() / 1000.0, showing);
+
+        if self.tab == TAB_MORE && matches!(self.phase, Phase::Opening | Phase::Open) {
+            let hover = if let Hit::More(h) = hit { Some(h) } else { None };
+            let down = if let Some(Hit::More(h)) = self.down { Some(h) } else { None };
+            busy |= self.more.step(dt, hover, down);
+        }
+        if self.tab == TAB_TIMER && matches!(self.phase, Phase::Opening | Phase::Open) {
+            let hover = if let Hit::Timer(h) = hit { Some(h) } else { None };
+            let down = if let Some(Hit::Timer(h)) = self.down { Some(h) } else { None };
+            busy |= self.timer_view.step(dt, hover, down);
+        }
 
         // the tab "Вид": chips swell, the switch glides, the colour of the preview moves
         if self.tab == TAB_LOOK && matches!(self.phase, Phase::Opening | Phase::Open) {
@@ -2282,12 +2583,15 @@ impl App {
                 }
             }
             Phase::Open => {
-                if self.auto_collapse && self.down.is_none() && !self.todo.wants_keyboard() && !self.clip.wants_keyboard() && !self.sites.wants_keyboard() && !self.weather.wants_keyboard() {
+                if self.auto_collapse && self.down.is_none() && !self.todo.wants_keyboard() && !self.clip.wants_keyboard() && !self.sites.wants_keyboard() && !self.weather.wants_keyboard() && !self.more.field.has_focus() {
                     let out = match self.pointer {
                         Some(p) => !self.inside_island(p, 16.0 * self.scale),
                         None => true,
                     };
-                    if out {
+                    if !out {
+                        self.keep_open = false;
+                    }
+                    if out && !self.keep_open {
                         self.outside_t += dt;
                         if self.outside_t > 1.2 {
                             self.collapse();
@@ -2346,9 +2650,12 @@ impl App {
             Phase::Open if self.tab == TAB_CLIP && self.clip.blinking() => Some(100),
             Phase::Open if self.tab == TAB_SITES && self.sites.blinking() => Some(100),
             Phase::Open if self.tab == TAB_WEATHER && self.weather.blinking() => Some(100),
+            Phase::Open if self.tab == TAB_MORE && self.more.field.has_focus() => Some(100),
+            Phase::Open if self.tab == TAB_TIMER => Some(100),
             Phase::Open => Some(if self.tab == TAB_MUSIC && self.media.playing { 200 } else { 300 }),
             Phase::Collapsed if self.pill.animating() => Some(33),
             Phase::Collapsed if self.pill.pending() => Some(60),
+            Phase::Collapsed if self.timer.counting() => Some(100),
             Phase::Collapsed => None,
             _ => Some(16),
         }
@@ -2423,7 +2730,7 @@ impl App {
     fn chrome_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.scale.to_bits().hash(&mut h);
+        (self.scale.to_bits(), self.tab == TAB_TIMER).hash(&mut h);
         for i in [1usize, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
             (q(self.btn[i].hov.v), q(self.btn[i].sc.v)).hash(&mut h);
         }
@@ -2452,6 +2759,12 @@ impl App {
         }
         if self.tab == TAB_LOOK {
             self.look.key().hash(&mut h);
+        }
+        if self.tab == TAB_MORE {
+            self.more.key().hash(&mut h);
+        }
+        if self.tab == TAB_TIMER {
+            self.timer_view.key().hash(&mut h);
         }
         if self.tab == TAB_SND {
             self.snd.key(self.master()).hash(&mut h);
@@ -2554,6 +2867,8 @@ impl App {
         let p = match self.tab {
             TAB_SYS => self.sys.draw(&mut self.fonts, s),
             TAB_LOOK => self.look.draw(&mut self.fonts, s),
+            TAB_MORE => self.more.draw(&mut self.fonts, s),
+            TAB_TIMER => self.timer_view.draw(&mut self.fonts, s),
             TAB_SND => {
                 let m = self.master();
                 self.snd.draw(&mut self.fonts, s, m)
@@ -2697,25 +3012,28 @@ impl App {
         let x = |v: f32| v * s;
         let y = |v: f32| v * s;
 
-        // ---- tabs: the light plate of the open one (it glides from tab to tab) is behind the buttons
-        if let Some(p) = rrect(x(self.ind_x.v), y(TAB_Y), self.ind_w.v.max(1.0) * s, TAB_H * s, 14.0 * s) {
-            fill(pm, &p, [242, 242, 242, 255], None);
-        }
-        for (i, name) in TABS.iter().enumerate() {
-            let (tx, tw) = self.tabs[i];
-            let b = btn[7 + i];
-            let (cx, cy) = (tx + tw / 2.0, TAB_Y + TAB_H / 2.0);
-            let k = b.sc.v;
-            if b.hov.v > 0.003 {
-                if let Some(p) = rrect(x(cx - tw * k / 2.0), y(cy - TAB_H * k / 2.0), tw * k * s, TAB_H * k * s, 14.0 * k * s) {
-                    fill(pm, &p, white(b.hov.v), None);
-                }
+        // the timer screen has no tabs
+        if self.tab != TAB_TIMER {
+            // ---- tabs: the light plate of the open one (it glides from tab to tab) is behind the buttons
+            if let Some(p) = rrect(x(self.ind_x.v), y(TAB_Y), self.ind_w.v.max(1.0) * s, TAB_H * s, 14.0 * s) {
+                fill(pm, &p, [242, 242, 242, 255], None);
             }
-            // the label fades from white (65 %) to dark while the tab becomes the open one
-            let a = self.tab_a[i].v.clamp(0.0, 1.0);
-            let mix = |from: f32, to: f32| (from + (to - from) * a).round().clamp(0.0, 255.0) as u8;
-            let col = [mix(255.0, 14.0), mix(255.0, 14.0), mix(255.0, 18.0), mix(166.0, 255.0)];
-            self.fonts.draw_center(pm, name, x(cx), y(cy + (7.0 + ASC * TAB_FONT - TAB_H / 2.0) * k), TAB_FONT * k * s, col, true);
+            for (i, name) in TABS.iter().enumerate() {
+                let (tx, tw) = self.tabs[i];
+                let b = btn[7 + i];
+                let (cx, cy) = (tx + tw / 2.0, TAB_Y + TAB_H / 2.0);
+                let k = b.sc.v;
+                if b.hov.v > 0.003 {
+                    if let Some(p) = rrect(x(cx - tw * k / 2.0), y(cy - TAB_H * k / 2.0), tw * k * s, TAB_H * k * s, 14.0 * k * s) {
+                        fill(pm, &p, white(b.hov.v), None);
+                    }
+                }
+                // the label fades from white (65 %) to dark while the tab becomes the open one
+                let a = self.tab_a[i].v.clamp(0.0, 1.0);
+                let mix = |from: f32, to: f32| (from + (to - from) * a).round().clamp(0.0, 255.0) as u8;
+                let col = [mix(255.0, 14.0), mix(255.0, 14.0), mix(255.0, 18.0), mix(166.0, 255.0)];
+                self.fonts.draw_center(pm, name, x(cx), y(cy + (7.0 + ASC * TAB_FONT - TAB_H / 2.0) * k), TAB_FONT * k * s, col, true);
+            }
         }
 
         // ---- close

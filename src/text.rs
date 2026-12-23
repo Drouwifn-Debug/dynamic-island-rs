@@ -11,6 +11,8 @@ type Key = (bool, u8, u16, u32);
 pub struct Fonts {
     regular: Vec<Font>,
     bold: Vec<Font>,
+    /// the thin face for very big digits
+    light: Option<Box<Fonts>>,
     cache: HashMap<Key, (Metrics, Vec<u8>)>,
     /// big fonts (CJK) that are read only when a character is not found in the others
     lazy: Vec<String>,
@@ -27,7 +29,7 @@ impl Fonts {
         if regular.is_empty() {
             return None;
         }
-        Some(Fonts { regular, bold, cache: HashMap::new(), lazy: Vec::new(), lazy_done: false })
+        Some(Fonts { regular, bold, light: None, cache: HashMap::new(), lazy: Vec::new(), lazy_done: false })
     }
 
     /// Fonts that every Windows has. The big Japanese / Chinese / Korean ones are loaded only if a title needs them.
@@ -38,7 +40,17 @@ impl Fonts {
         };
         let mut f = Fonts::from_data(read(&["segoeui.ttf", "seguisym.ttf", "arial.ttf"]), read(&["segoeuib.ttf"]))?;
         f.lazy = ["YuGothM.ttc", "msyh.ttc", "malgun.ttf"].iter().map(|n| format!("{}\\Fonts\\{}", dir, n)).collect();
+        f.light = Fonts::from_data(read(&["segoeuil.ttf"]), Vec::new()).map(Box::new);
         Some(f)
+    }
+
+    /// The thin face, or the usual one where there is none.
+    pub fn light(&mut self) -> &mut Fonts {
+        if self.light.is_some() {
+            self.light.as_mut().unwrap()
+        } else {
+            self
+        }
     }
 
     fn pick(&mut self, bold: bool, ch: char) -> (bool, usize, u16) {

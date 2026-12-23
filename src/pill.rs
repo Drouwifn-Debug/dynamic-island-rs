@@ -121,6 +121,8 @@ pub struct Pill {
     charge_until: f64,
 
     timer: Option<u32>,
+    /// "Фокус " / "Отдых " of a pomodoro
+    timer_prefix: &'static str,
     done: (String, f64),
     event: (String, f64),
 
@@ -161,6 +163,7 @@ impl Pill {
             low_shown: false,
             charge_until: 0.0,
             timer: None,
+            timer_prefix: "",
             done: (String::new(), 0.0),
             event: (String::new(), 0.0),
             clock: Clock::default(),
@@ -247,6 +250,10 @@ impl Pill {
     /// Seconds left on the timer; `None` or 0 = no timer.
     pub fn set_timer(&mut self, secs: Option<u32>) {
         self.timer = secs.filter(|s| *s > 0);
+    }
+
+    pub fn set_timer_prefix(&mut self, p: &'static str) {
+        self.timer_prefix = p;
     }
 
     /// A green check with a word ("Готово") for `secs` seconds.
@@ -495,7 +502,7 @@ impl Pill {
             }
             Mode::Timer => {
                 let px = 12.5 * k;
-                let text = fmt_time(self.timer.unwrap_or(0));
+                let text = format!("{}{}", self.timer_prefix, fmt_time(self.timer.unwrap_or(0)));
                 let tw = fonts.measure(&text, 12.5, true);
                 let x = cx - (16.0 + 7.0 + tw) / 2.0 * k;
                 let o = rgb(ORANGE, 1.0);
@@ -636,6 +643,6 @@ fn ease_out(t: f32) -> f32 {
 }
 
 /// "m:ss" (no hours: a timer longer than an hour just shows many minutes, like the PowerShell version).
-fn fmt_time(sec: u32) -> String {
+pub(crate) fn fmt_time(sec: u32) -> String {
     format!("{}:{:02}", sec / 60, sec % 60)
 }

@@ -2,14 +2,17 @@
 //! moved / resized with every frame. Pixels with zero alpha let the mouse through, so the island never blocks anything.
 
 use super::{log, mixer, net, sys, winrt, MediaMsg};
-use dynamic_island::calendar::Now;
+use dynamic_island::backup;
+use dynamic_island::calendar::{days_from_civil, parts, stamp, Mins, Now};
+use dynamic_island::ics;
+use dynamic_island::moreview::HOTKEYS;
 use dynamic_island::field::{Key, Mods};
 use dynamic_island::lyrics::LyrRequest;
 use dynamic_island::media::Cmd;
 use dynamic_island::pill::{Battery, Clock};
 use dynamic_island::soundview::MixCmd;
 use dynamic_island::text::Fonts;
-use dynamic_island::ui::{App, Frame};
+use dynamic_island::ui::{App, Frame, Phase, Request};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +20,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::*;
@@ -25,6 +29,8 @@ use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATU
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
@@ -36,6 +42,16 @@ const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WM_MEDIA: u32 = WM_APP + 1;
 const WM_FRAME: u32 = WM_APP + 3;
 const WM_TRAY: u32 = WM_APP + 2;
+/// a dialog was asked for: it runs its own message loop, so it is opened while the state is not borrowed
+const WM_ASKED: u32 = WM_APP + 4;
+const ASK_BACKUP: usize = 1;
+const ASK_RESTORE: usize = 2;
+const HOTKEY_ID: i32 = 1;
+/// the calendar by link is read again after this long; sooner when it could not be loaded
+const ICS_EVERY: Duration = Duration::from_secs(30 * 60);
+const ICS_RETRY: Duration = Duration::from_secs(5 * 60);
+/// a dialog is open: no second one
+static DIALOG: AtomicBool = AtomicBool::new(false);
 const TIMER_ID: usize = 1;
 /// once a second: the clock and the battery
 const TIMER_SLOW: usize = 2;
@@ -115,6 +131,11 @@ struct State {
     tx_icon: Sender<String>,
     tx_wx: Sender<dynamic_island::weather::WxRequest>,
     tx_city: Sender<dynamic_island::weather::CityRequest>,
+    tx_ics: Sender<String>,
+    /// when the calendar by link is read next
+    ics_due: Option<Instant>,
+    /// hidden over a full screen program
+    hidden: bool,
     dib: Dib,
     last: Instant,
     timer_ms: u32,
@@ -203,8 +224,117 @@ unsafe fn capture(hwnd: HWND, x: i32, y: i32, wd: i32, ht: i32) -> Option<Vec<u8
     out
 }
 
+/// The hotkey of the settings ("Ctrl+Alt+I"); the tab says so when another program has it.
+unsafe fn register_hotkey(st: &mut State) {
+    UnregisterHotKey(st.hwnd, HOTKEY_ID);
+    let mut mods = MOD_NOREPEAT;
+    let mut vk = 0u32;
+    for part in HOTKEYS[st.app.prefs().hotkey].split('+') {
+        match part {
+            "Ctrl" => mods |= MOD_CONTROL,
+            "Alt" => mods |= MOD_ALT,
+            "Shift" => mods |= MOD_SHIFT,
+            "Space" => vk = VK_SPACE as u32,
+            k if k.len() == 1 => vk = k.as_bytes()[0] as u32,
+            _ => {}
+        }
+    }
+    let busy = vk != 0 && RegisterHotKey(st.hwnd, HOTKEY_ID, mods, vk) == 0;
+    if busy {
+        log("hotkey: another program has it");
+    }
+    st.app.set_hotkey_busy(busy);
+}
+
+/// Asks the thread of the calendar for the file of the link (if there is one).
+fn request_ics(st: &mut State) {
+    let url = st.app.prefs().ics_url.clone();
+    if url.is_empty() {
+        st.ics_due = None;
+        return;
+    }
+    st.ics_due = Some(Instant::now() + ICS_EVERY);
+    let _ = st.tx_ics.send(url);
+}
+
+/// A time in UTC as the clock of this computer shows it.
+fn utc_to_local(t: Mins) -> Mins {
+    let (y, m, d, h, min) = parts(t);
+    unsafe {
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        utc.wYear = y as u16;
+        utc.wMonth = m as u16;
+        utc.wDay = d as u16;
+        utc.wHour = h as u16;
+        utc.wMinute = min as u16;
+        let mut local: SYSTEMTIME = std::mem::zeroed();
+        if SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) == 0 {
+            return t;
+        }
+        stamp(local.wYear as i64, local.wMonth as i64, local.wDay as i64, local.wHour as i64, local.wMinute as i64)
+    }
+}
+
+/// The downloaded calendar: parsed and shown in the tabs. An answer for a link that was changed meanwhile is dropped.
+unsafe fn ics_arrived(st: &mut State, url: &str, text: Option<String>) {
+    if url != st.app.prefs().ics_url {
+        return;
+    }
+    let mut t: SYSTEMTIME = std::mem::zeroed();
+    GetLocalTime(&mut t);
+    let today = days_from_civil(t.wYear as i64, t.wMonth as i64, t.wDay as i64);
+    let events = text.filter(|t| t.contains("BEGIN:VCALENDAR")).map(|t| ics::parse(&t, today, &utc_to_local));
+    if events.is_none() {
+        st.ics_due = Some(Instant::now() + ICS_RETRY);
+    }
+    st.app.ics_loaded(events);
+}
+
+/// The island gets out of the way of a full screen game, film or presentation (and comes back).
+unsafe fn check_full_screen(st: &mut State) {
+    let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
+    let full = st.app.prefs().hide_full
+        && SHQueryUserNotificationState(&mut state) == 0
+        && (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE);
+    if full != st.hidden && st.shown {
+        st.hidden = full;
+        if full {
+            st.app.collapse();
+            ShowWindow(st.hwnd, SW_HIDE);
+        } else {
+            ShowWindow(st.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
 /// Whatever the interface wants from Windows: commands for the player, the screen grab, the timer.
 unsafe fn after(st: &mut State) {
+    for r in st.app.take_requests() {
+        match r {
+            Request::Autostart(on) => {
+                set_autostart(on);
+                st.app.set_autostart(autostart_enabled());
+            }
+            Request::Hotkey => register_hotkey(st),
+            Request::HideFull => check_full_screen(st),
+            Request::Ics => request_ics(st),
+            Request::Backup => {
+                PostMessageW(st.hwnd, WM_ASKED, ASK_BACKUP, 0);
+            }
+            Request::Restore => {
+                PostMessageW(st.hwnd, WM_ASKED, ASK_RESTORE, 0);
+            }
+            Request::Quit => {
+                PostMessageW(st.hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+    // the tab "Ещё": its switches go into the settings file
+    if let Some(pairs) = st.app.take_more_save() {
+        for (name, value) in pairs {
+            super::save_setting(name, &value);
+        }
+    }
     for c in st.app.take_commands() {
         let _ = st.tx_cmd.send(c);
     }
@@ -388,6 +518,10 @@ unsafe fn frame(st: &mut State) {
 unsafe fn poll_system(st: &mut State) {
     let mut t: SYSTEMTIME = std::mem::zeroed();
     GetLocalTime(&mut t);
+    check_full_screen(st);
+    if st.ics_due.is_some_and(|t| Instant::now() >= t) {
+        request_ics(st);
+    }
     st.app.set_clock(Clock { hour: t.wHour as u8, minute: t.wMinute as u8, weekday: t.wDayOfWeek as u8, day: t.wDay as u8, month: t.wMonth as u8 });
     st.app.set_now(Now::new(t.wYear as i64, t.wMonth as i64, t.wDay as i64, t.wHour as i64, t.wMinute as i64, t.wSecond as i64));
     let mut p: SYSTEM_POWER_STATUS = std::mem::zeroed();
@@ -570,6 +704,7 @@ unsafe fn drain_media(st: &mut State) {
             MediaMsg::Favicon(h, img) => st.app.set_icon(&h, img),
             MediaMsg::Weather(r) => st.app.weather_result(r),
             MediaMsg::Cities(r) => st.app.cities_result(r),
+            MediaMsg::Ics(url, text) => ics_arrived(st, &url, text),
         }
     }
 }
@@ -587,6 +722,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         PostQuitMessage(0);
         return 0;
     }
+    if msg == WM_ASKED {
+        if !DIALOG.swap(true, Ordering::AcqRel) {
+            ask(hwnd, wp);
+            DIALOG.store(false, Ordering::Release);
+        }
+        return 0;
+    }
     // the menu of the tray icon runs its own message loop: it must not happen while the state is borrowed
     if msg == WM_TRAY {
         let ev = (lp & 0xFFFF) as u32;
@@ -597,16 +739,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 return 0;
             }
             with_state(|st| match cmd {
-                CMD_AUTOSTART => set_autostart(!autostart_enabled()),
-                CMD_OPEN => {
-                    st.app.open();
+                CMD_AUTOSTART => {
+                    set_autostart(!autostart_enabled());
+                    st.app.set_autostart(autostart_enabled());
+                    after(st);
+                }
+                CMD_OPEN if !st.hidden => {
+                    st.app.show();
                     after(st);
                 }
                 _ => {}
             });
         } else if ev == WM_LBUTTONDBLCLK {
             with_state(|st| {
-                st.app.open();
+                if st.hidden {
+                    return;
+                }
+                st.app.show();
                 after(st);
             });
         }
@@ -707,6 +856,14 @@ unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) 
             let (x, y) = cursor();
             st.app.pointer_up(x, y);
             after(st);
+            Some(0)
+        }
+        WM_HOTKEY => {
+            // not while the island is hidden over a game
+            if !st.hidden && !(st.app.phase() == Phase::Wait) {
+                st.app.toggle();
+                after(st);
+            }
             Some(0)
         }
         WM_MOUSEWHEEL => {
@@ -899,6 +1056,116 @@ fn set_autostart(on: bool) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------- settings to a file
+
+/// The settings as they are in the data folder now.
+fn settings_files() -> Vec<(String, String)> {
+    backup::FILES.iter().filter_map(|n| super::load_file_opt(n).map(|t| (n.to_string(), t))).collect()
+}
+
+unsafe fn say(hwnd: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    MessageBoxW(hwnd, w(text).as_ptr(), w("Dynamic Island").as_ptr(), flags)
+}
+
+/// The window "save as" or "open" of Windows. None = the user closed it.
+unsafe fn file_dialog(hwnd: HWND, save: bool, title: &str, name: &str) -> Option<std::path::PathBuf> {
+    let filter = w("Настройки островка (*.json)\0*.json\0Все файлы\0*.*\0");
+    let title = w(title);
+    let ext = w("json");
+    let mut buf = vec![0u16; 2048];
+    for (d, c) in buf.iter_mut().zip(name.encode_utf16()) {
+        *d = c;
+    }
+    let mut o: OPENFILENAMEW = std::mem::zeroed();
+    o.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    o.hwndOwner = hwnd;
+    o.lpstrFilter = filter.as_ptr();
+    o.lpstrFile = buf.as_mut_ptr();
+    o.nMaxFile = buf.len() as u32;
+    o.lpstrTitle = title.as_ptr();
+    o.lpstrDefExt = ext.as_ptr();
+    o.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST };
+    let ok = if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) };
+    if ok == 0 {
+        return None;
+    }
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+}
+
+unsafe fn save_backup(hwnd: HWND) {
+    let mut t: SYSTEMTIME = std::mem::zeroed();
+    GetLocalTime(&mut t);
+    let name = format!("island-settings-{:04}-{:02}-{:02}.json", t.wYear, t.wMonth, t.wDay);
+    let Some(path) = file_dialog(hwnd, true, "Куда сохранить настройки островка", &name) else { return };
+    let files = settings_files();
+    let secrets = backup::has_secrets(&files)
+        && say(
+            hwnd,
+            "Сохранить в файл закреплённые записи буфера обмена и ссылку на календарь?\r\n\r\nВ файле они лежат открытым текстом, а папка «Документы» часто синхронизируется с облаком. Лучше нажать «Нет».",
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES;
+    match std::fs::write(&path, backup::pack(&files, secrets)) {
+        Ok(()) => say(hwnd, &format!("Настройки сохранены:\r\n{}", path.display()), MB_OK | MB_ICONINFORMATION),
+        Err(e) => say(hwnd, &format!("Не получилось сохранить файл: {}", e), MB_OK | MB_ICONERROR),
+    };
+}
+
+/// Reads a backup over the current settings and restarts the island.
+unsafe fn load_backup(hwnd: HWND) {
+    let Some(path) = file_dialog(hwnd, false, "Какой файл настроек загрузить", "") else { return };
+    let read = std::fs::metadata(&path)
+        .ok()
+        .filter(|m| m.len() <= backup::MAX_SIZE)
+        .and_then(|_| std::fs::read_to_string(&path).ok())
+        .ok_or("файл не читается или слишком большой")
+        .and_then(|t| backup::unpack(&t));
+    let files = match read {
+        Ok(f) => f,
+        Err(e) => {
+            say(hwnd, &format!("Это не файл настроек островка: {}.", e), MB_OK | MB_ICONERROR);
+            return;
+        }
+    };
+    say(hwnd, "Настройки загружены. Островок перезапустится.", MB_OK | MB_ICONINFORMATION);
+    // from here on no window of ours waits for the user: nothing can write the old settings over the new ones
+    let current = settings_files();
+    super::save_file("before-restore.json", &backup::pack(&current, true));
+    let old_settings = current.iter().find(|f| f.0 == "settings.txt").map(|f| f.1.as_str()).unwrap_or("");
+    for (name, text) in &files {
+        if name == "settings.txt" {
+            super::save_file(name, &backup::keep_secret(old_settings, text));
+        } else {
+            super::save_file(name, text);
+        }
+    }
+    if let Err(e) = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--restart").spawn()) {
+        log(&format!("restart failed: {}", e));
+    }
+    DestroyWindow(hwnd);
+}
+
+/// The dialogs of "Настройки в файл". The island window is made the active one while they are open, so that they come to
+/// the front; afterwards the program that was there gets the keyboard back.
+unsafe fn ask(hwnd: HWND, what: usize) {
+    let fg = GetForegroundWindow();
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE as isize));
+    SetForegroundWindow(hwnd);
+    match what {
+        ASK_BACKUP => save_backup(hwnd),
+        ASK_RESTORE => load_backup(hwnd),
+        _ => {}
+    }
+    // (after a restore the window is gone already)
+    if IsWindow(hwnd) != 0 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        if fg != hwnd && !fg.is_null() && IsWindow(fg) != 0 {
+            SetForegroundWindow(fg);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------- start
 
 fn message(text: &str) {
@@ -910,11 +1177,23 @@ fn message(text: &str) {
 pub fn run() {
     std::panic::set_hook(Box::new(|info| log(&format!("PANIC: {}", info))));
     unsafe {
-        // only one island
-        let mutex = CreateMutexW(null(), 0, w("Local\\DynamicIslandRs").as_ptr());
-        if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            return;
-        }
+        // only one island (after a restore the old one is still closing: wait for it)
+        let restart = std::env::args().any(|a| a == "--restart");
+        let mut tries = if restart { 50 } else { 0 };
+        let mutex = loop {
+            let m = CreateMutexW(null(), 0, w("Local\\DynamicIslandRs").as_ptr());
+            if m.is_null() || GetLastError() != ERROR_ALREADY_EXISTS {
+                break m;
+            }
+            CloseHandle(m);
+            if tries == 0 {
+                return;
+            }
+            tries -= 1;
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        // the dialogs and the shell want it
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let fonts = match Fonts::system() {
@@ -976,6 +1255,8 @@ pub fn run() {
         net::spawn_cities(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_city);
         sys::spawn(hwnd as isize, WM_MEDIA, tx_media.clone());
         mixer::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_mix);
+        let (tx_ics, rx_ics) = channel::<String>();
+        net::spawn_ics(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_ics);
         winrt::spawn(hwnd as isize, WM_MEDIA, tx_media, rx_cmd);
 
         // the pacer: wakes the interface once per screen refresh, but only while something moves
@@ -1008,8 +1289,10 @@ pub fn run() {
         app.load_cities(super::load_file_opt("cities.txt").as_deref());
         app.set_lyrics_on(super::load_setting("lyrics").map(|v| v != "0").unwrap_or(true));
         app.load_look(super::load_setting);
+        app.load_more(super::load_setting);
+        app.set_autostart(autostart_enabled());
         ST.with(|c| {
-            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, tx_ics, ics_due: None, hidden: false, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
         });
         tray_add(hwnd);
         log(&format!("started: dpi scale {}, screen {}x{}", scale, screen.2, screen.3));
@@ -1020,6 +1303,8 @@ pub fn run() {
                 poll_system(st);
                 // what is on the clipboard now is the first entry of the history
                 read_clip(st);
+                register_hotkey(st);
+                request_ics(st);
                 frame(st);
             }
         });

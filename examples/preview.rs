@@ -875,6 +875,48 @@ fn look(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32
     save("66_player_accent", app);
 }
 
+fn more(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32, Option<(i32, i32)>), center: (i32, i32), raw: &[u8]) {
+    use dynamic_island::moreview::MoreHit;
+    use dynamic_island::timerview::TimerHit;
+    let click = |app: &mut App, p: (i32, i32)| {
+        app.pointer_move(p.0, p.1);
+        app.pointer_down(p.0, p.1);
+        app.pointer_up(p.0, p.1);
+    };
+    let open = |app: &mut App| {
+        app.pointer_down(center.0, center.1);
+        app.pointer_up(center.0, center.1);
+        let req = app.take_backdrop_request().unwrap();
+        app.provide_backdrop(raw, req.w as usize, req.h as usize);
+        run(app, 1.2, Some(center));
+    };
+    let tab = app.tab_point(9);
+    click(app, tab);
+    run(app, 1.0, Some(tab));
+    save("70_more", app);
+    app.set_autostart(true);
+    let p = app.section_point(app.more().point(MoreHit::Switch(2)));
+    click(app, p);
+    let p = app.section_point(app.more().point(MoreHit::IcsBox));
+    click(app, p);
+    app.text_input("https://calendar.google.com/calendar/ical/me/basic.ics");
+    run(app, 0.6, Some(p));
+    save("71_more_typed", app);
+    let p = app.section_point(app.more().point(MoreHit::Pomo));
+    click(app, p);
+    run(app, 1.5, Some((100, 900)));
+    save("72_pill_focus", app);
+    open(app);
+    save("73_timer", app);
+    let p = app.section_point(app.timer_view().point(TimerHit::Pause));
+    click(app, p);
+    run(app, 0.6, Some(p));
+    save("74_timer_paused", app);
+    let p = app.section_point(app.timer_view().point(TimerHit::Stop));
+    click(app, p);
+    run(app, 1.5, Some((100, 900)));
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "preview_out".into());
     let scale: f32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
@@ -1088,5 +1130,6 @@ fn main() {
     sites(&mut app, &save, &run);
     weather(&mut app, &save, &run);
     look(&mut app, &save, &run);
+    more(&mut app, &save, &run, center, &raw);
     eprintln!("done");
 }

@@ -1,10 +1,15 @@
 //! Tests of the tabs of the open island: switching, what is read while "Система" is open, what is remembered.
 
+use crate::calendar::{stamp, Now};
+use crate::field::{Key, Mods};
+use crate::ics::IcsEvent;
 use crate::media::Cmd;
+use crate::moreview::MoreHit;
+use crate::timerview::TimerHit;
 use crate::soundview::{MixCmd, MixItem, SoundView};
 use crate::sysview::SysSample;
 use crate::text::Fonts;
-use crate::ui::{App, Phase};
+use crate::ui::{App, Phase, Request};
 
 fn fonts() -> Option<Fonts> {
     let data = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").ok()?;
@@ -612,4 +617,140 @@ fn the_look_tab_changes_the_island_at_once_and_is_remembered() {
 
 fn value(pairs: Option<Vec<(&'static str, String)>>, name: &str) -> String {
     pairs.expect("the settings are written").into_iter().find(|p| p.0 == name).expect("the name").1
+}
+
+/// An island that is open on the tab "Ещё".
+fn on_more() -> Option<(App, (i32, i32))> {
+    let mut app = App::new(fonts()?, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let pill = (960, 24);
+    run(&mut app, 0.3, pill);
+    click(&mut app, pill);
+    app.backdrop_failed();
+    run(&mut app, 1.0, pill);
+    let tab = app.tab_point(9);
+    click(&mut app, tab);
+    assert_eq!(app.tab(), 9);
+    run(&mut app, 0.5, tab);
+    Some((app, pill))
+}
+
+#[test]
+fn a_timer_takes_over_the_panel_counts_and_ends() {
+    let Some((mut app, pill)) = on_more() else { return };
+    let p = app.section_point(app.more().point(MoreHit::Minute(0)));
+    click(&mut app, p);
+    assert!(app.timer().running());
+    run(&mut app, 2.0, (0, 600));
+    assert_eq!(app.phase(), Phase::Collapsed);
+    assert_eq!(app.timer().secs(), Some(58));
+
+    // the open panel shows the timer and no tabs
+    click(&mut app, pill);
+    app.backdrop_failed();
+    run(&mut app, 1.0, pill);
+    assert_eq!(app.phase(), Phase::Open);
+    let tab = app.tab_point(1);
+    click(&mut app, tab);
+    assert_ne!(app.tab(), 1);
+    let pause = app.section_point(app.timer_view().point(TimerHit::Pause));
+    click(&mut app, pause);
+    assert!(app.timer().paused());
+    run(&mut app, 3.0, pause);
+    let left = app.timer().secs();
+    run(&mut app, 3.0, pause);
+    assert_eq!(app.timer().secs(), left);
+    let pause = app.section_point(app.timer_view().point(TimerHit::Pause));
+    click(&mut app, pause);
+    assert!(!app.timer().paused());
+
+    // the time runs out: the panel closes, one sound, and the tab of before is back
+    app.tick(100.0, Some(pill));
+    assert!(!app.timer().running());
+    assert_eq!(app.take_beep(), Some(false));
+    run(&mut app, 2.0, (0, 600));
+    assert_eq!((app.phase(), app.tab()), (Phase::Collapsed, 9));
+}
+
+#[test]
+fn stopping_the_pomodoro_and_what_only_the_platform_can_do() {
+    let Some((mut app, pill)) = on_more() else { return };
+    let p = app.section_point(app.more().point(MoreHit::Pomo));
+    click(&mut app, p);
+    assert_eq!(app.timer().prefix(), "Фокус ");
+    run(&mut app, 2.0, (0, 600));
+    assert_eq!(app.next_tick_ms(), Some(100));
+    click(&mut app, pill);
+    app.backdrop_failed();
+    run(&mut app, 1.0, pill);
+    let stop = app.section_point(app.timer_view().point(TimerHit::Stop));
+    click(&mut app, stop);
+    assert!(!app.timer().running());
+    run(&mut app, 2.0, (0, 600));
+    assert_eq!((app.phase(), app.tab()), (Phase::Collapsed, 9));
+    assert_eq!(app.next_tick_ms(), None);
+
+    click(&mut app, pill);
+    app.backdrop_failed();
+    run(&mut app, 1.0, pill);
+    for (hit, want) in [(MoreHit::Switch(0), Request::Autostart(true)), (MoreHit::Switch(3), Request::HideFull), (MoreHit::Hotkey(2), Request::Hotkey)] {
+        let p = app.section_point(app.more().point(hit));
+        click(&mut app, p);
+        assert_eq!(app.take_requests(), vec![want]);
+    }
+    let p = app.section_point(app.more().point(MoreHit::Switch(1)));
+    click(&mut app, p);
+    assert!(!app.pill_options().equalizer);
+    let saved = app.take_more_save().unwrap();
+    assert!(saved.contains(&("eq", "0".to_string())) && saved.contains(&("hotkey", "Ctrl+Alt+Space".to_string())));
+    let p = app.section_point(app.more().point(MoreHit::Backup));
+    click(&mut app, p);
+    assert_eq!(app.take_requests(), vec![Request::Backup]);
+    run(&mut app, 2.0, (0, 600));
+    assert_eq!(app.phase(), Phase::Collapsed);
+}
+
+#[test]
+fn a_calendar_link_is_typed_and_its_events_reach_the_todo_tab() {
+    let Some((mut app, pill)) = on_more() else { return };
+    app.set_now(Now::new(2026, 12, 23, 10, 0, 0));
+    let p = app.section_point(app.more().point(MoreHit::IcsBox));
+    click(&mut app, p);
+    assert!(app.keyboard_wanted());
+    app.text_input("webcal://example.com/a.ics");
+    app.key_down(Key::Enter, Mods::default());
+    assert_eq!(app.take_requests(), vec![Request::Ics]);
+    assert_eq!(app.prefs().ics_url, "https://example.com/a.ics");
+    let event = |h: i64, name: &str, all_day: bool| IcsEvent { t: stamp(2026, 12, 23, h, 0), name: name.into(), all_day };
+    app.ics_loaded(Some(vec![event(0, "Праздник", true), event(15, "Созвон", false)]));
+    let tab = app.tab_point(1);
+    click(&mut app, tab);
+    assert_eq!(app.tab(), 1);
+    assert!(!app.keyboard_wanted());
+    run(&mut app, 1.0, pill);
+    assert_eq!(app.todo().hero_lines(), ("Сегодня весь день".into(), "Праздник".into(), "Сегодня · весь день".into()));
+    assert_eq!(app.todo().event_rows(), 1);
+    // imported events are not written to the file of our own
+    assert!(app.take_todo_save().map_or(true, |f| f.1.is_empty()));
+}
+
+#[test]
+fn opened_by_the_hotkey_it_waits_for_the_pointer() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    let away = (100, 900);
+    run(&mut app, 0.3, away);
+    app.toggle();
+    app.backdrop_failed();
+    run(&mut app, 4.0, away);
+    assert_eq!(app.phase(), Phase::Open);
+    run(&mut app, 0.3, (960, 200));
+    run(&mut app, 2.0, away);
+    assert_eq!(app.phase(), Phase::Collapsed);
+    app.toggle();
+    app.backdrop_failed();
+    run(&mut app, 1.0, away);
+    app.toggle();
+    run(&mut app, 1.0, away);
+    assert_eq!(app.phase(), Phase::Collapsed);
 }

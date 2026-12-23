@@ -112,6 +112,35 @@ impl Drop for Http {
     }
 }
 
+/// The thread of the calendar by link: gets the link, downloads the .ics, sends the text to the window.
+/// The link is a secret of the user: it is never written to the log.
+pub fn spawn_ics(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<String>) {
+    let _ = std::thread::Builder::new().name("calendar".into()).spawn(move || {
+        while let Ok(mut url) = rx.recv() {
+            while let Ok(n) = rx.try_recv() {
+                url = n;
+            }
+            let res = match dynamic_island::ics::split_url(&url) {
+                Some((host, path)) => Http::new(&host).and_then(|h| h.get_raw(&path, "text/calendar")),
+                None => Err("not an https link".to_string()),
+            };
+            let text = match res {
+                Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+                Err(e) => {
+                    super::log(&format!("calendar: {}", e));
+                    None
+                }
+            };
+            if tx.send(MediaMsg::Ics(url, text)).is_err() {
+                break;
+            }
+            unsafe {
+                PostMessageW(hwnd as _, msg, 0, 0);
+            }
+        }
+    });
+}
+
 /// The thread of the lyrics: gets requests, asks lrclib.net, sends the answer to the window.
 pub fn spawn(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<LyrRequest>) {
     let _ = std::thread::Builder::new().name("lyrics".into()).spawn(move || {

@@ -119,7 +119,26 @@ struct TRow {
     hov: bool,
 }
 
+/// Where an event comes from: typed here, or the calendar by link (with a time, or the whole day).
+const OWN: u8 = 0;
+const TIMED: u8 = 1;
+const ALL_DAY: u8 = 2;
+
+fn row_key(t: Mins, name: &str, from: u8) -> String {
+    format!("{}|{}|{}", to_text(t), name, from)
+}
+
+fn row_when(t: Mins, from: u8, now: Mins) -> String {
+    if from == ALL_DAY {
+        fmt_day(t, now)
+    } else {
+        fmt_short(t, now)
+    }
+}
+
 struct ERow {
+    /// `OWN`, `TIMED` or `ALL_DAY`: only our own events have the "x"
+    from: u8,
     key: String,
     t: Mins,
     name: String,
@@ -147,6 +166,8 @@ pub struct TodoView {
     todos: Vec<TRow>,
     /// our own events, sorted by time
     events: Vec<(Mins, String)>,
+    /// the events of the calendar by link: time, name, whole day (not saved, cannot be removed here)
+    imported: Vec<(Mins, String, bool)>,
     ev_rows: Vec<ERow>,
     hero: Hero,
     hero_a: Tween,
@@ -177,6 +198,7 @@ impl TodoView {
         TodoView {
             todos: Vec::new(),
             events: Vec::new(),
+            imported: Vec::new(),
             ev_rows: Vec::new(),
             hero: Hero { key: "#".into(), head: String::new(), head_col: [255, 255, 255, 160], title: String::new(), when: String::new() },
             hero_a: Tween::new(1.0),
@@ -267,10 +289,21 @@ impl TodoView {
         self.reminders(n)
     }
 
+    /// The events of the calendar by link (an empty list = no calendar).
+    pub fn set_imported(&mut self, list: Vec<(Mins, String, bool)>) {
+        if list == self.imported {
+            return;
+        }
+        self.imported = list;
+        self.sync_events(false);
+        self.refresh_hero(true);
+    }
+
     /// 5 minutes before an event and at its start.
     fn reminders(&mut self, now: Now) -> Vec<Reminder> {
         let mut out = Vec::new();
-        for (t, n) in &self.events {
+        let timed = self.imported.iter().filter(|e| !e.2).map(|e| (&e.0, &e.1));
+        for (t, n) in self.events.iter().map(|e| (&e.0, &e.1)).chain(timed) {
             let secs = (*t - now.mins) * 60 - now.secs as i64;
             let mins = secs as f32 / 60.0;
             if mins > 5.5 || mins < -3.0 {
@@ -292,12 +325,21 @@ impl TodoView {
         out
     }
 
-    /// The events that are still to come, the nearest first.
-    fn coming(&self) -> Vec<&(Mins, String)> {
-        match self.now {
-            Some(n) => self.events.iter().filter(|(t, _)| upcoming(*t, n.mins)).collect(),
-            None => Vec::new(),
-        }
+    /// The events that are still to come, the nearest first: time, name, where from.
+    fn coming(&self) -> Vec<(Mins, String, u8)> {
+        let Some(n) = self.now else {
+            return Vec::new();
+        };
+        let own = self.events.iter().filter(|(t, _)| upcoming(*t, n.mins)).map(|(t, name)| (*t, name.clone(), OWN));
+        let today = n.mins.div_euclid(1440);
+        let other = self
+            .imported
+            .iter()
+            .filter(|(t, _, whole)| if *whole { t.div_euclid(1440) >= today } else { upcoming(*t, n.mins) })
+            .map(|(t, name, whole)| (*t, name.clone(), if *whole { ALL_DAY } else { TIMED }));
+        let mut all: Vec<_> = own.chain(other).collect();
+        all.sort();
+        all
     }
 
     /// Brings the list of rows in line with the events: our own events that ended 6 hours ago are forgotten, the nearest one
@@ -311,20 +353,21 @@ impl TodoView {
         if self.events.len() != before {
             self.out.push(TodoEvent::Save);
         }
-        let want: Vec<(Mins, String)> = self.coming().into_iter().skip(1).take(SHOWN_EVENTS).cloned().collect();
-        let keys: Vec<String> = want.iter().map(|(t, n)| format!("{}|{}", to_text(*t), n)).collect();
+        let want: Vec<(Mins, String, u8)> = self.coming().into_iter().skip(1).take(SHOWN_EVENTS).collect();
+        let keys: Vec<String> = want.iter().map(|(t, n, f)| row_key(*t, n, *f)).collect();
         for r in self.ev_rows.iter_mut() {
             if r.gone.is_none() && !keys.contains(&r.key) {
                 r.leave();
             }
         }
         let mut fresh = 0;
-        for ((t, n), key) in want.iter().zip(&keys) {
+        for ((t, n, from), key) in want.iter().zip(&keys) {
             if let Some(r) = self.ev_rows.iter_mut().find(|r| r.gone.is_none() && r.key == *key) {
-                r.when = fmt_short(*t, now.mins);
+                r.when = row_when(*t, *from, now.mins);
                 continue;
             }
-            let mut row = ERow::new(key.clone(), *t, n.clone(), fmt_short(*t, now.mins));
+            let mut row = ERow::new(key.clone(), *t, n.clone(), row_when(*t, *from, now.mins));
+            row.from = *from;
             if pop_all || self.hero.key != "#" {
                 row.pop(fresh);
             }
@@ -357,14 +400,29 @@ impl TodoView {
         let Some(now) = self.now else {
             return;
         };
-        let next = self.coming().first().map(|(t, n)| (*t, n.clone()));
+        let next = self.coming().into_iter().next();
+        let green = [GREEN[0], GREEN[1], GREEN[2], 255];
         let hero = match next {
-            Some((t, n)) => {
+            Some((t, n, ALL_DAY)) => {
+                let days = t.div_euclid(1440) - now.mins.div_euclid(1440);
+                Hero {
+                    key: row_key(t, &n, ALL_DAY),
+                    head: match days {
+                        0 => "Сегодня весь день".to_string(),
+                        1 => "Завтра".to_string(),
+                        d => format!("Через {d} дн."),
+                    },
+                    head_col: green,
+                    title: n,
+                    when: format!("{} · весь день", fmt_day(t, now.mins)),
+                }
+            }
+            Some((t, n, from)) => {
                 let soon = (t - now.mins) < 60 && mins_left(t, now) < 60;
                 Hero {
-                    key: format!("{}|{}", to_text(t), n),
+                    key: row_key(t, &n, from),
                     head: fmt_in(t, now),
-                    head_col: if soon { ORANGE } else { [GREEN[0], GREEN[1], GREEN[2], 255] },
+                    head_col: if soon { ORANGE } else { green },
                     title: n,
                     when: fmt_when(t, now.mins),
                 }
@@ -494,7 +552,7 @@ impl TodoView {
         }
         let key = r.key.clone();
         r.leave();
-        if let Some(p) = self.events.iter().position(|(t, n)| format!("{}|{}", to_text(*t), n) == key) {
+        if let Some(p) = self.events.iter().position(|(t, n)| row_key(*t, n, OWN) == key) {
             self.events.remove(p);
         }
         self.out.push(TodoEvent::Save);
@@ -600,7 +658,7 @@ impl TodoView {
         }
         if inside((0.0, EV_Y, COL_W, EV_H), x, y) {
             for (i, r) in self.ev_rows.iter().enumerate() {
-                if r.gone.is_some() {
+                if r.gone.is_some() || r.from != OWN {
                     continue;
                 }
                 let ry = EV_Y + r.y - self.ev_scroll;
@@ -983,9 +1041,12 @@ fn draw_event(fonts: &mut Fonts, pm: &mut Pixmap, s: f32, r: &ERow, y0: f32) {
     }
     let when = fonts.fit(&r.when, 10.5 * s, false, EV_WHEN_W * s);
     fonts.draw(pm, &when, 12.0 * s, (y0 + (EV_ROW_H - 10.5 * LINE) / 2.0 + ASC * 10.5) * s, 10.5 * s, white(160.0 / 255.0), false);
-    let name = fonts.fit(&r.name, 12.5 * s, false, (COL_W - 12.0 - 12.0 - EV_WHEN_W - 24.0) * s);
+    let own = r.from == OWN;
+    let name = fonts.fit(&r.name, 12.5 * s, false, (COL_W - 12.0 - 12.0 - EV_WHEN_W - if own { 24.0 } else { 0.0 }) * s);
     fonts.draw(pm, &name, (12.0 + EV_WHEN_W) * s, (y0 + (EV_ROW_H - 12.5 * LINE) / 2.0 + ASC * 12.5) * s, 12.5 * s, white(1.0), false);
-    x_button(pm, s, (EV_X.0, y0 + EV_X.1, EV_X.2, EV_X.3), r.del, r.x_a.v);
+    if own {
+        x_button(pm, s, (EV_X.0, y0 + EV_X.1, EV_X.2, EV_X.3), r.del, r.x_a.v);
+    }
 }
 
 /// A row of a task, its top is at `y0` DIP.
@@ -1072,6 +1133,7 @@ impl TRow {
 impl ERow {
     fn new(key: String, t: Mins, name: String, when: String) -> ERow {
         ERow {
+            from: OWN,
             key,
             t,
             name,
