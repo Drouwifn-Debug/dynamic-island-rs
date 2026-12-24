@@ -615,6 +615,76 @@ fn the_look_tab_changes_the_island_at_once_and_is_remembered() {
     assert_eq!(app.look().look.theme, 2);
 }
 
+#[test]
+fn the_droplet_is_dragged_along_the_bar_and_opens_the_tab_under_it() {
+    // with glass at two sizes of the screen, and with the plain tabs
+    for (scale, glass) in [(1.0f32, true), (1.5, true), (1.0, false)] {
+        let Some(f) = fonts() else { return };
+        let (w, h) = ((1920.0 * scale) as i32, (1080.0 * scale) as i32);
+        let mut app = App::new(f, scale, (0, 0, w, h));
+        app.auto_collapse = false;
+        if !glass {
+            app.load_look(|name| (name == "glass").then(|| "0".to_string()));
+        }
+        let pill = (w / 2, (24.0 * scale) as i32);
+        run(&mut app, 0.3, pill);
+        click(&mut app, pill);
+        match app.take_backdrop_request() {
+            Some(req) => {
+                let raw: Vec<u8> = (0..(req.w * req.h) as usize).flat_map(|i| [(i % 251) as u8, (i % 13) as u8 * 19, 180, 0]).collect();
+                app.provide_backdrop(&raw, req.w as usize, req.h as usize);
+            }
+            None => app.backdrop_failed(),
+        }
+        run(&mut app, 1.0, pill);
+        assert_eq!(app.phase(), Phase::Open);
+        assert_eq!(app.has_glass(), glass);
+
+        // held on one tab, moved along the bar, let go over another
+        let drag = |app: &mut App, from: usize, to: (i32, i32)| {
+            let a = app.tab_point(from);
+            app.pointer_move(a.0, a.1);
+            app.pointer_down(a.0, a.1);
+            for k in 1..=12 {
+                let p = (a.0 + (to.0 - a.0) * k / 12, a.1 + (to.1 - a.1) * k / 12);
+                app.pointer_move(p.0, p.1);
+                run(app, 1.0 / 60.0, p);
+            }
+            app.pointer_up(to.0, to.1);
+            run(app, 1.2, to);
+        };
+        let to = app.tab_point(6);
+        drag(&mut app, 1, to);
+        assert_eq!(app.tab(), 6, "scale {scale}, glass {glass}");
+        // let go far below the bar: the tab under the pointer's place along it
+        let under = app.tab_point(2);
+        drag(&mut app, 6, (under.0, under.1 + (300.0 * scale) as i32));
+        assert_eq!(app.tab(), 2);
+        // past the ends of the bar: the first and the last tab
+        let last = app.tab_point(9);
+        drag(&mut app, 2, (last.0 + (60.0 * scale) as i32, last.1));
+        assert_eq!(app.tab(), 9);
+        let first = app.tab_point(0);
+        drag(&mut app, 9, (first.0 - (60.0 * scale) as i32, first.1));
+        assert_eq!(app.tab(), 0);
+        // a shaky click is still a click
+        let p = app.tab_point(4);
+        app.pointer_move(p.0, p.1);
+        app.pointer_down(p.0, p.1);
+        app.pointer_move(p.0 + 2, p.1 + 1);
+        app.pointer_up(p.0 + 2, p.1 + 1);
+        run(&mut app, 1.2, p);
+        assert_eq!(app.tab(), 4);
+        // closing right after a click, with the droplet still in the air
+        let p = app.tab_point(8);
+        click(&mut app, p);
+        run(&mut app, 0.05, p);
+        app.collapse();
+        run(&mut app, 1.5, (0, 600));
+        assert_eq!(app.phase(), Phase::Collapsed);
+    }
+}
+
 fn value(pairs: Option<Vec<(&'static str, String)>>, name: &str) -> String {
     pairs.expect("the settings are written").into_iter().find(|p| p.0 == name).expect("the name").1
 }

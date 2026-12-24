@@ -45,7 +45,12 @@ impl Spring {
     }
 
     pub fn settled(&self) -> bool {
-        (self.x - self.target).abs() < 0.15 && self.v.abs() < 1.2
+        self.near(0.15, 1.2)
+    }
+
+    /// Within `dx` of the target and slower than `dv` (for springs that move in small numbers).
+    pub fn near(&self, dx: f32, dv: f32) -> bool {
+        (self.x - self.target).abs() < dx && self.v.abs() < dv
     }
 
     pub fn finish(&mut self) {

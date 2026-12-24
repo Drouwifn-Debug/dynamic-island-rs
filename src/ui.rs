@@ -13,6 +13,7 @@ use crate::compose::{self, GlassRef, LayerRef, Material, Shape, Sweep};
 use crate::draw::*;
 use crate::field::{Key, Mods};
 use crate::lens::{render_lens, LensParams};
+use crate::liquid::{self, Capsule, Source};
 use crate::lyrics::{LyrRequest, LyrResult};
 use crate::lookview::{Look, LookEvent, LookHit, LookView};
 use crate::lyrview::LyrView;
@@ -70,6 +71,20 @@ const LINE: f32 = 1.33;
 const TAB_Y: f32 = 15.0;
 const TAB_FONT: f32 = 11.5;
 const TAB_H: f32 = TAB_FONT * LINE + 14.0;
+// with liquid glass the tabs sit in a capsule of glass
+const BAR_PAD: f32 = 5.0;
+const BAR_Y: f32 = TAB_Y - BAR_PAD;
+const BAR_H: f32 = TAB_H + 2.0 * BAR_PAD;
+const BAR_CY: f32 = TAB_Y + TAB_H / 2.0;
+/// the droplet looks at a picture drawn this many times finer than the screen, so that what it magnifies stays sharp
+const LENS_K: f32 = 1.2;
+/// how long the droplet stays lifted after a click (s)
+const LENS_HOLD: f32 = 0.16;
+/// the round glass button that closes the panel: its middle and diameter
+const CLOSE_C: (f32, f32) = (631.0, BAR_CY);
+const CLOSE_D: f32 = 30.0;
+/// the dark ink on the light glass
+const INK: [u8; 3] = [24, 24, 30];
 
 // The music tab: the player is a stack of 286 px that is centred in the free height (62 .. 498).
 const PL_X: f32 = 26.0;
@@ -231,8 +246,9 @@ fn make_glass(g: &Grab, s: f32, refract: u8) -> Option<Glass> {
     let down = if lens { (2.0 * s).floor().max(2.0) as usize } else { (4.0 * s).round().max(2.0) as usize };
     let (snap_w, snap_h, luma, data) = if lens {
         let snap = backdrop::prepare(&g.raw, g.w, g.h, g.hole, down)?;
-        let p = LensParams { strength: (refract as f32 / 100.0).min(1.2), bevel_px: 30.0 * snap.w as f32 / 660.0, ..LensParams::default() };
-        let data = render_lens(&snap, &p, 0.0, 0.0, snap.w as f32, snap.h as f32, PANEL_R * s / down as f32);
+        let soft = backdrop::soften(&snap, 6, 3);
+        let p = LensParams { strength: (refract as f32 / 100.0).min(1.2), bevel_px: 34.0 * snap.w as f32 / 660.0, ..LensParams::default() };
+        let data = render_lens(&snap, Some(&soft), &p, 0.0, 0.0, snap.w as f32, snap.h as f32, PANEL_R * s / down as f32);
         (snap.w, snap.h, snap.luma, data)
     } else {
         // as blurred as the old 4 px Gaussian on a picture reduced four times
@@ -327,12 +343,25 @@ pub struct App {
     tabs: Vec<(f32, f32)>,
     lyr_w: f32,
 
-    // the tabs: which one is open, the light plate under it (place and width), how "active" the text of each one looks, and the
-    // fade / slide of the contents that appear when the tab changes
+    // the tabs: which one is open, how "active" the text of each one looks, and the fade / slide of the contents that appear
+    // when the tab changes
     tab: usize,
-    ind_x: Tween,
-    ind_w: Tween,
     tab_a: [Tween; 10],
+    // the droplet (or the light plate without glass) on the open tab: its middle and width (DIP), how far it is lifted off
+    // the bar (0..1) and how pressed the bar is
+    lens_x: Spring,
+    lens_w: Spring,
+    lift: Spring,
+    press: Spring,
+    lens_hold: f32,
+    /// where the pointer went down on the bar, and whether the droplet follows it now
+    lens_from: f32,
+    lens_drag: bool,
+    /// the panel under the bar as it looks when open, with its own tint and with a lighter one (RGBA)
+    strip: Option<(u64, Pixmap, Pixmap)>,
+    /// the glass of the bar and the close button (with their shadows), and the picture the droplet looks at
+    bar: Option<(u64, Pixmap)>,
+    lens_src: Option<(u64, Pixmap)>,
     sec_a: Tween,
     sec_dy: Tween,
     // the tab "Система"
@@ -485,6 +514,36 @@ pub struct App {
 const RIM_DEFAULT: (f32, f32) = (-0.7071, -0.7071);
 const LIGHT_DEFAULT: (f32, f32) = (-0.55, -0.83);
 
+/// The colour of the open tab on the light glass: the accent, darkened until it reads there; a grey or white accent gives
+/// the blue of iOS.
+fn tab_ink(accent: [u8; 3]) -> [u8; 3] {
+    let f = |v: u8| v as f32 / 255.0;
+    let (h, sat, mut v) = theme::rgb_to_hsv(f(accent[0]), f(accent[1]), f(accent[2]));
+    if sat < 0.3 || v < 0.3 {
+        return [0, 86, 200];
+    }
+    let linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    loop {
+        let (r, g, b) = theme::hsv_to_rgb(h, sat, v);
+        if 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) <= 0.08 || v < 0.25 {
+            return [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8];
+        }
+        v *= 0.95;
+    }
+}
+
+/// The cross of the close button: `d` = half of its size, in pixels.
+fn cross(pm: &mut Pixmap, cx: f32, cy: f32, d: f32, color: [u8; 4], width: f32) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - d, cy - d);
+    pb.line_to(cx + d, cy + d);
+    pb.move_to(cx + d, cy - d);
+    pb.line_to(cx - d, cy + d);
+    if let Some(p) = pb.finish() {
+        stroke(pm, &p, color, width, true, None);
+    }
+}
+
 fn pm(w: u32, h: u32) -> Pixmap {
     Pixmap::new(w.max(1), h.max(1)).expect("pixmap")
 }
@@ -554,9 +613,17 @@ impl App {
             tabs,
             lyr_w,
             tab: TAB_MUSIC,
-            ind_x: Tween::new(first.0),
-            ind_w: Tween::new(first.1),
             tab_a,
+            lens_x: Spring::new(first.0 + first.1 / 2.0),
+            lens_w: Spring::new(first.1),
+            lift: Spring::new(0.0),
+            press: Spring::new(0.0),
+            lens_hold: 0.0,
+            lens_from: 0.0,
+            lens_drag: false,
+            strip: None,
+            bar: None,
+            lens_src: None,
             sec_a: Tween::new(1.0),
             sec_dy: Tween::new(0.0),
             sys: SysView::new(),
@@ -1533,6 +1600,7 @@ impl App {
         self.light_dirty = true;
         self.dirty = true;
         match self.down {
+            Some(Hit::Tab(_)) => self.drag_lens(),
             Some(Hit::Prog) => self.drag_progress(),
             Some(Hit::Vol) => self.drag_volume(),
             Some(Hit::More(_)) if self.more.dragging() => {
@@ -1589,6 +1657,12 @@ impl App {
             self.more.field.set_focus(false);
         }
         match h {
+            Hit::Tab(i) => {
+                // the droplet lifts off the bar and goes to the pressed tab at once
+                self.lens_from = self.local((sx as f32, sy as f32)).0;
+                self.lens_drag = false;
+                self.aim_lens(i);
+            }
             Hit::More(mh) => {
                 if let Some((x, _)) = self.snd_local() {
                     self.more.press(&mut self.fonts, Some(mh), x, false);
@@ -1655,6 +1729,10 @@ impl App {
             }
             return;
         }
+        if let Some(Hit::Tab(_)) = d {
+            self.release_lens(d, h);
+            return;
+        }
         if d != Some(h) {
             return;
         }
@@ -1683,7 +1761,6 @@ impl App {
                 self.muted = !self.muted;
             }
             Hit::Lyr => self.toggle_lyrics(),
-            Hit::Tab(i) => self.set_tab(i),
             Hit::Look(lh) => {
                 self.look.click(lh);
                 self.apply_look();
@@ -1803,9 +1880,9 @@ impl App {
                 self.apply_look();
                 self.phase = Phase::Closing;
                 self.t_phase = 0.0;
-                self.retint(0.14, true);
+                // the glass stays under the tint while it darkens (fading it would show the desktop twice)
+                self.retint(0.12, true);
                 self.content.go(0.0, 0.12, Ease::Linear);
-                self.bd.go(0.0, 0.16, Ease::Linear);
                 self.dirty = true;
             }
             Phase::Wait => {
@@ -1894,10 +1971,11 @@ impl App {
         self.outside_t = 0.0;
         self.tune_all(0.52, 0.82);
         self.aim(PANEL_W, PANEL_H, PANEL_R);
-        // glass 0 -> 1 in 340 ms, the pill content away in 90 ms
+        // the glass is there almost at once (a slow fade would show the sharp desktop and its blurred copy together), the
+        // pill content goes away in 90 ms
         self.bd.set(0.0);
         if self.glass.is_some() {
-            self.bd.go(1.0, 0.34, Linear);
+            self.bd.go(1.0, 0.08, Linear);
         }
         self.compact.go(0.0, 0.09, Linear);
         // the panel: opacity 0 -> 1 in 260 ms after 130 ms, glides up 14 px in 420 ms after 110 ms
@@ -1938,9 +2016,10 @@ impl App {
     /// The tab that was open is open again (no animation): the plate under it, the colour of the labels, the contents.
     fn snap_tab(&mut self) {
         if let Some(&(x, w)) = self.tabs.get(self.tab) {
-            self.ind_x.set(x);
-            self.ind_w.set(w);
+            self.lens_x.snap(x + w / 2.0);
+            self.lens_w.snap(w);
         }
+        self.rest_lens();
         for (i, t) in self.tab_a.iter_mut().enumerate() {
             t.set(if i == self.tab { 1.0 } else { 0.0 });
         }
@@ -1963,8 +2042,8 @@ impl App {
         }
     }
 
-    /// A click on a tab: the light plate glides to it (340 ms, a little overshoot), the labels change colour (240 ms), the old
-    /// contents vanish at once and the new ones fade in while they glide up 10 px (240 ms).
+    /// A tab was chosen: the droplet glides to it, the labels change colour (240 ms), the old contents vanish at once and the
+    /// new ones fade in while they glide up 10 px (240 ms).
     fn set_tab(&mut self, i: usize) {
         use Ease::*;
         if i == self.tab || i >= TABS.len() || self.phase != Phase::Open {
@@ -1972,9 +2051,8 @@ impl App {
         }
         let prev = self.tab;
         self.tab = i;
-        let (x, w) = self.tabs[i];
-        self.ind_x.go(x, 0.34, BackOut(0.6));
-        self.ind_w.go(w, 0.34, BackOut(0.6));
+        self.aim_lens(i);
+        self.lens_hold = LENS_HOLD;
         for (k, t) in self.tab_a.iter_mut().enumerate() {
             t.go(if k == i { 1.0 } else { 0.0 }, 0.24, Linear);
         }
@@ -2044,6 +2122,104 @@ impl App {
         self.dirty = true;
     }
 
+    // ------------------------------------------------------------------ the droplet on the tab bar
+
+    /// Sends the droplet to tab `i`.
+    fn aim_lens(&mut self, i: usize) {
+        if let Some(&(x, w)) = self.tabs.get(i) {
+            self.lens_x.tune(0.40, 0.74);
+            self.lens_w.tune(0.40, 0.80);
+            self.lens_x.set_target(x + w / 2.0);
+            self.lens_w.set_target(w);
+        }
+    }
+
+    /// The droplet lies on the open tab, still.
+    fn rest_lens(&mut self) {
+        self.lift.snap(0.0);
+        self.press.snap(0.0);
+        self.lens_hold = 0.0;
+        self.lens_drag = false;
+    }
+
+    /// The tab whose middle is closest to `x` (DIP).
+    fn nearest_tab(&self, x: f32) -> usize {
+        let mid = |i: &usize| (self.tabs[*i].0 + self.tabs[*i].1 / 2.0 - x).abs();
+        (0..self.tabs.len()).min_by(|a, b| mid(a).total_cmp(&mid(b))).unwrap_or(self.tab)
+    }
+
+    /// The button is held on the bar and the pointer moves: the droplet follows it, as wide as the tabs it passes.
+    fn drag_lens(&mut self) {
+        let Some(p) = self.pointer else { return };
+        let (x, _) = self.local(p);
+        if !self.lens_drag && (x - self.lens_from).abs() < 4.0 {
+            return;
+        }
+        self.lens_drag = true;
+        let mids: Vec<(f32, f32)> = self.tabs.iter().map(|&(tx, tw)| (tx + tw / 2.0, tw)).collect();
+        let x = x.clamp(mids[0].0, mids[mids.len() - 1].0);
+        let k = mids.iter().rposition(|m| m.0 <= x).unwrap_or(0).min(mids.len() - 2);
+        let (a, b) = (mids[k], mids[k + 1]);
+        let w = a.1 + (b.1 - a.1) * ((x - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+        self.lens_x.tune(0.16, 0.86);
+        self.lens_w.tune(0.20, 0.90);
+        self.lens_x.set_target(x);
+        self.lens_w.set_target(w);
+        self.dirty = true;
+    }
+
+    /// The button is let go: after a drag the tab under the droplet opens, after a click the clicked one.
+    fn release_lens(&mut self, down: Option<Hit>, up: Hit) {
+        let i = if self.lens_drag {
+            self.pointer.map_or(self.tab, |p| self.nearest_tab(self.local(p).0))
+        } else {
+            match up {
+                Hit::Tab(i) if down == Some(up) => i,
+                _ => self.tab,
+            }
+        };
+        self.lens_drag = false;
+        self.lens_hold = LENS_HOLD;
+        self.set_tab(i);
+        self.aim_lens(self.tab);
+    }
+
+    fn lens_moving(&self) -> bool {
+        self.lens_hold > 0.0 || !self.lens_x.settled() || !self.lens_w.settled() || !self.lift.near(0.004, 0.04) || !self.press.near(0.004, 0.04)
+    }
+
+    /// The droplet: lifted off the bar while it is held or travels, down again when it has arrived. True while it moves.
+    fn step_lens(&mut self, dt: f32) -> bool {
+        if !self.expanded {
+            return false;
+        }
+        self.lens_hold = (self.lens_hold - dt).max(0.0);
+        let held = matches!(self.down, Some(Hit::Tab(_))) && self.phase == Phase::Open;
+        let up = held || self.lens_hold > 0.0 || (self.lens_x.x - self.lens_x.target).abs() > 6.0;
+        let to = if up { 1.0 } else { 0.0 };
+        if self.lift.target != to {
+            // quick off the bar, softer down, with a little jelly
+            if up {
+                self.lift.tune(0.24, 0.85);
+            } else {
+                self.lift.tune(0.38, 0.62);
+            }
+            self.lift.set_target(to);
+        }
+        self.press.set_target(if held { 1.0 } else { 0.0 });
+        self.press.tune(0.30, 0.75);
+        let moving = self.lens_moving();
+        if moving {
+            for (sp, dx, dv) in [(&mut self.lens_x, 0.15, 1.2), (&mut self.lens_w, 0.15, 1.2), (&mut self.lift, 0.004, 0.04), (&mut self.press, 0.004, 0.04)] {
+                sp.step(dt);
+                if sp.near(dx, dv) {
+                    sp.finish();
+                }
+            }
+        }
+        moving
+    }
+
     /// Where everything is when the lyrics are on / off: player shift and size, card shift and opacity, button look.
     fn lyr_rest(&self) -> (f32, f32, f32, f32, f32) {
         if self.lyr_on {
@@ -2089,15 +2265,18 @@ impl App {
     fn finish_collapse(&mut self) {
         self.expanded = false;
         self.phase = Phase::Collapsed;
-        self.bd.set(0.0);
         self.content.set(0.0);
         self.sweep_a.set(0.0);
         self.compact.set(1.0);
         self.pill.reveal();
         self.rim_dir = RIM_DEFAULT;
         self.light = LIGHT_DEFAULT;
-        self.glass = None;
+        // the glass stays under the shrinking shape (dropped when the pill is still again)
         self.panel = None;
+        self.strip = None;
+        self.bar = None;
+        self.lens_src = None;
+        self.rest_lens();
         self.player = None;
         self.card = None;
         self.tab_pix = None;
@@ -2243,7 +2422,8 @@ impl App {
                 if self.tab == TAB_MUSIC && inside(self.lyr_rect(), x, y) {
                     return Hit::Lyr;
                 }
-                if y >= TAB_Y && y < TAB_Y + TAB_H && self.tab != TAB_TIMER {
+                let (top, height) = if self.look.look.glass { (BAR_Y, BAR_H) } else { (TAB_Y, TAB_H) };
+                if y >= top && y < top + height && self.tab != TAB_TIMER {
                     for (i, (tx, tw)) in self.tabs.iter().enumerate() {
                         if x >= *tx && x < tx + tw {
                             return Hit::Tab(i);
@@ -2378,7 +2558,7 @@ impl App {
     /// Moves the layers of the island. Returns true while something moves.
     fn step_layers(&mut self, dt: f32) -> bool {
         let mut busy = false;
-        for t in [&mut self.bd, &mut self.wash, &mut self.content, &mut self.content_dy, &mut self.compact, &mut self.sweep_x, &mut self.sweep_a, &mut self.pl_dx, &mut self.pl_k, &mut self.card_dx, &mut self.card_a, &mut self.lyr_btn, &mut self.ind_x, &mut self.ind_w, &mut self.sec_a, &mut self.sec_dy] {
+        for t in [&mut self.bd, &mut self.wash, &mut self.content, &mut self.content_dy, &mut self.compact, &mut self.sweep_x, &mut self.sweep_a, &mut self.pl_dx, &mut self.pl_k, &mut self.card_dx, &mut self.card_a, &mut self.lyr_btn, &mut self.sec_a, &mut self.sec_dy] {
             busy |= t.step(dt);
         }
         for t in self.tab_a.iter_mut() {
@@ -2389,7 +2569,11 @@ impl App {
     }
 
     fn layers_busy(&self) -> bool {
-        [&self.bd, &self.wash, &self.content, &self.content_dy, &self.compact, &self.sweep_x, &self.sweep_a, &self.pl_dx, &self.pl_k, &self.card_dx, &self.card_a, &self.lyr_btn, &self.ind_x, &self.ind_w, &self.sec_a, &self.sec_dy]
+        self.layers_anim() || self.lens_moving()
+    }
+
+    fn layers_anim(&self) -> bool {
+        [&self.bd, &self.wash, &self.content, &self.content_dy, &self.compact, &self.sweep_x, &self.sweep_a, &self.pl_dx, &self.pl_k, &self.card_dx, &self.card_a, &self.lyr_btn, &self.sec_a, &self.sec_dy]
             .iter()
             .any(|t| t.active())
             || self.tab_a.iter().any(|t| t.active())
@@ -2413,6 +2597,7 @@ impl App {
         let hit = self.hit();
         busy |= self.step_widgets(dt, hit);
         busy |= self.step_layers(dt);
+        busy |= self.step_lens(dt);
 
         // the lyrics: ask for the text of the song that plays, move the lines with the music
         let showing = self.lyr_on && self.tab == TAB_MUSIC && matches!(self.phase, Phase::Opening | Phase::Open);
@@ -2564,6 +2749,8 @@ impl App {
                 }
                 if self.big && self.springs_settled() && !self.layers_busy() {
                     self.big = false;
+                    self.glass = None;
+                    self.bd.set(0.0);
                     self.dirty = true;
                 }
             }
@@ -2689,8 +2876,8 @@ impl App {
         if self.expanded && self.tab == TAB_MUSIC && self.card_a.v > 0.003 {
             self.ensure_card();
         }
-        // an open, motionless panel: everything but the rim light comes from the cache
-        let cacheable = self.phase == Phase::Open && self.springs_settled() && !self.layers_busy();
+        // an open, motionless panel: everything but the droplet and the rim light comes from the cache
+        let cacheable = self.phase == Phase::Open && self.springs_settled() && !self.layers_anim();
         let key = if cacheable {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (self.content_key(), self.glass_id, fw, fh, ix.to_bits(), iy.to_bits()).hash(&mut h);
@@ -2715,6 +2902,11 @@ impl App {
                 p
             }
         };
+        let content_a = self.content.v;
+        if content_a > 0.003 {
+            let left = (shape.x + shape.w * 0.5 - (PANEL_W * s).round() * 0.5).round();
+            self.draw_droplet(&mut out, left, shape.y.round() + self.content_dy.v * s, content_a);
+        }
         let t2 = std::time::Instant::now();
         self.stats.build_ms += (t2 - t0).as_secs_f32() * 1000.0;
 
@@ -2730,11 +2922,26 @@ impl App {
     fn chrome_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.scale.to_bits(), self.tab == TAB_TIMER).hash(&mut h);
-        for i in [1usize, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
-            (q(self.btn[i].hov.v), q(self.btn[i].sc.v)).hash(&mut h);
+        let glass = self.look.look.glass;
+        (self.scale.to_bits(), self.tab == TAB_TIMER, glass).hash(&mut h);
+        (q(self.btn[1].hov.v), q(self.btn[1].sc.v)).hash(&mut h);
+        let lifted = glass && self.lift.x >= 0.34;
+        if !lifted {
+            for i in 7..=16 {
+                (q(self.btn[i].hov.v), q(self.btn[i].sc.v)).hash(&mut h);
+            }
         }
-        (q(self.ind_x.v), q(self.ind_w.v)).hash(&mut h);
+        if glass {
+            // the plate shows while the droplet is down, the accent of the open tab fades as it rises
+            let (plate, ink) = ((1.0 - self.lift.x * 3.0).clamp(0.0, 1.0), (1.0 - self.lift.x * 2.0).clamp(0.0, 1.0));
+            (q(plate), q(ink), q(self.lift.x.min(0.0)), lifted, q(self.press.x)).hash(&mut h);
+            if plate > 0.003 {
+                (q(self.lens_x.x), q(self.lens_w.x)).hash(&mut h);
+            }
+            (self.strip_key(), self.look.look.refract, self.look.look.accent).hash(&mut h);
+        } else {
+            (q(self.lens_x.x), q(self.lens_w.x)).hash(&mut h);
+        }
         for t in &self.tab_a {
             q(t.v).hash(&mut h);
         }
@@ -2828,6 +3035,9 @@ impl App {
     /// The strip with the tabs and the buttons, at full size, on a see-through picture. It does not depend on the place or
     /// the size of the island: while the island grows or shrinks, this picture is only uncovered through the island shape.
     fn ensure_panel(&mut self) {
+        if self.look.look.glass {
+            self.ensure_strip();
+        }
         let key = self.chrome_key();
         if matches!(&self.panel, Some((k, _)) if *k == key) {
             return;
@@ -3005,8 +3215,67 @@ impl App {
 
     // ---- the music tab
 
-    /// The strip at the top: the tabs, the close button and the "Текст" button.
+    /// The strip at the top: the tabs and the close button. With liquid glass they lie on a light capsule of glass.
     fn draw_chrome(&mut self, pm: &mut Pixmap) {
+        if self.look.look.glass {
+            self.draw_glass_chrome(pm);
+        } else {
+            self.draw_flat_chrome(pm);
+        }
+    }
+
+    fn draw_glass_chrome(&mut self, pm: &mut Pixmap) {
+        let s = self.scale;
+        let btn = self.btn;
+        self.ensure_bar();
+        if let Some((_, b)) = &self.bar {
+            pm.draw_pixmap(0, 0, b.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+        let lift = self.lift.x;
+        if self.tab != TAB_TIMER {
+            // the open tab: a darker capsule in the bar; when it lifts off, the droplet takes its place
+            let rest = (1.0 - lift * 3.0).clamp(0.0, 1.0);
+            if rest > 0.003 {
+                // a little jelly when it lands
+                let jelly = lift.min(0.0);
+                let (w, h) = (self.lens_w.x * (1.0 - jelly * 0.5), (BAR_H - 6.0) * (1.0 + jelly * 1.2));
+                if let Some(p) = rrect((self.lens_x.x - w / 2.0) * s, (BAR_CY - h / 2.0) * s, w * s, h * s, h / 2.0 * s) {
+                    fill(pm, &p, [0, 0, 0, (24.0 * rest) as u8], None);
+                    stroke(pm, &p, [255, 255, 255, (90.0 * rest) as u8], 0.8 * s, false, None);
+                }
+            }
+            let accent = tab_ink(self.look.look.accent);
+            for (i, name) in TABS.iter().enumerate() {
+                let (tx, tw) = self.tabs[i];
+                let b = btn[7 + i];
+                let (cx, cy) = (tx + tw / 2.0, BAR_CY);
+                let k = if lift < 0.34 { b.sc.v } else { 1.0 };
+                if b.hov.v > 0.003 && lift < 0.34 {
+                    let h = BAR_H - 6.0;
+                    if let Some(p) = rrect((cx - tw / 2.0) * s, (cy - h / 2.0) * s, tw * s, h * s, h / 2.0 * s) {
+                        fill(pm, &p, [0, 0, 0, (b.hov.v * 130.0) as u8], None);
+                    }
+                }
+                // dark ink; the open tab wears the accent once the droplet has landed (under the droplet it shows the accent)
+                let a = self.tab_a[i].v.clamp(0.0, 1.0) * (1.0 - lift * 2.0).clamp(0.0, 1.0);
+                let col = theme::mix3(INK, accent, a);
+                let baseline = (cy + (7.0 + ASC * TAB_FONT - TAB_H / 2.0) * k) * s;
+                self.fonts.draw_center(pm, name, cx * s, baseline, TAB_FONT * k * s, [col[0], col[1], col[2], (236.0 + 19.0 * a) as u8], true);
+            }
+        }
+        // ---- close: the cross on its glass button
+        let k = btn[1].sc.v;
+        if btn[1].hov.v > 0.003 {
+            let d = CLOSE_D * k;
+            if let Some(p) = rrect((CLOSE_C.0 - d / 2.0) * s, (CLOSE_C.1 - d / 2.0) * s, d * s, d * s, d / 2.0 * s) {
+                fill(pm, &p, white(btn[1].hov.v * 1.6), None);
+            }
+        }
+        cross(pm, CLOSE_C.0 * s, CLOSE_C.1 * s, 3.8 * k * s, [INK[0], INK[1], INK[2], 230], 1.8 * k * s);
+    }
+
+    /// Without liquid glass: white labels and a light plate under the open one, as in the old island.
+    fn draw_flat_chrome(&mut self, pm: &mut Pixmap) {
         let s = self.scale;
         let btn = self.btn;
         let x = |v: f32| v * s;
@@ -3015,7 +3284,8 @@ impl App {
         // the timer screen has no tabs
         if self.tab != TAB_TIMER {
             // ---- tabs: the light plate of the open one (it glides from tab to tab) is behind the buttons
-            if let Some(p) = rrect(x(self.ind_x.v), y(TAB_Y), self.ind_w.v.max(1.0) * s, TAB_H * s, 14.0 * s) {
+            let w = self.lens_w.x.max(1.0);
+            if let Some(p) = rrect(x(self.lens_x.x - w / 2.0), y(TAB_Y), w * s, TAB_H * s, 14.0 * s) {
                 fill(pm, &p, [242, 242, 242, 255], None);
             }
             for (i, name) in TABS.iter().enumerate() {
@@ -3038,19 +3308,167 @@ impl App {
 
         // ---- close
         icon_button(pm, s, CLOSE_R, btn[1], 0.149, 12.0);
-        {
-            let c = (CLOSE_R.0 + 13.0, CLOSE_R.1 + 13.0);
-            let k = btn[1].sc.v;
-            let d = 3.65 * k * s;
-            let mut pb = PathBuilder::new();
-            pb.move_to(x(c.0) - d, y(c.1) - d);
-            pb.line_to(x(c.0) + d, y(c.1) + d);
-            pb.move_to(x(c.0) + d, y(c.1) - d);
-            pb.line_to(x(c.0) - d, y(c.1) + d);
-            if let Some(p) = pb.finish() {
-                stroke(pm, &p, white(1.0), 1.7 * k * s, true, None);
-            }
+        let k = btn[1].sc.v;
+        cross(pm, x(CLOSE_R.0 + 13.0), y(CLOSE_R.1 + 13.0), 3.65 * k * s, white(1.0), 1.7 * k * s);
+    }
+
+    // ---- the glass under and over the tabs
+
+    fn strip_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.scale.to_bits(), self.glass_id, self.wash.target().to_bits()).hash(&mut h);
+        for v in self.tint.target().iter().chain(self.wash_rgb.iter()) {
+            v.to_bits().hash(&mut h);
         }
+        h.finish()
+    }
+
+    /// The panel under the bar as it looks when it is open: with its own tint (for the droplet) and with a lighter one that
+    /// lets more of the desktop through, frosted (for the bar). While the panel closes the old picture stays.
+    fn ensure_strip(&mut self) {
+        let key = self.strip_key();
+        if matches!(&self.strip, Some((k, ..)) if *k == key) || (self.phase == Phase::Closing && self.strip.is_some()) {
+            return;
+        }
+        let s = self.scale;
+        let (w, h) = ((PANEL_W * s).round() as u32, (CHROME_H * s).round() as u32);
+        let tint = self.tint.target();
+        let wash = if self.wash.target() > 0.004 { Some((self.wash_rgb, self.wash.target())) } else { None };
+        let shape = Shape { x: 0.0, y: 0.0, w: PANEL_W * s, h: PANEL_H * s, r: PANEL_R * s };
+        let picture = |alpha: f32| -> Pixmap {
+            let mut p = pm(w, h);
+            let glass = self.glass.as_ref().map(|g| GlassRef { pix: &g.pix, left: 0, top: 0, opacity: 1.0 });
+            let mat = Material { glass, tint: [tint[0], tint[1], tint[2], alpha], wash, shine: 1.0 };
+            compose::compose(&mut p, shape, &mat, &[], None, s);
+            // the composer writes in the order of Windows
+            for px in p.data_mut().chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            p
+        };
+        let real = picture(tint[3]);
+        let mut light = picture(tint[3] * 0.45);
+        backdrop::frost_rgba(light.data_mut(), w as usize, h as usize, (3.0 * s).round() as usize, 2, 1.7);
+        self.strip = Some((key, real, light));
+        self.bar = None;
+        self.lens_src = None;
+    }
+
+    /// How strongly the glass bends, as the slider "Преломление" says (1 at its default).
+    fn bend(&self) -> f32 {
+        (self.look.look.refract as f32 / 85.0).min(1.2)
+    }
+
+    /// The bar around the tabs in a picture of `s` pixels per DIP, grown a little by `press`.
+    fn bar_capsule(&self, s: f32, press: f32) -> Capsule {
+        let (first, last) = (self.tabs[0], self.tabs[self.tabs.len() - 1]);
+        let (x0, x1) = (first.0 - BAR_PAD, last.0 + last.1 + BAR_PAD);
+        let bend = self.bend();
+        Capsule {
+            cx: (x0 + x1) / 2.0 * s,
+            cy: BAR_CY * s,
+            w: (x1 - x0) * (1.0 + 0.012 * press) * s,
+            h: BAR_H * (1.0 + 0.045 * press) * s,
+            mag: 1.0,
+            bevel: 14.0 * s,
+            bend: 0.9 * bend,
+            chroma: 0.10 * bend,
+            frost: 0.66,
+            rim: 0.95,
+            glow: 0.22,
+            shade: 0.0,
+            core: 0.0,
+            prism: 0.0,
+            shadow: 0.32,
+            alpha: 1.0,
+        }
+    }
+
+    fn ensure_bar(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let Some((key, _, light)) = &self.strip else { return };
+        (key, q(self.press.x), self.look.look.refract, self.tab == TAB_TIMER).hash(&mut h);
+        let key = h.finish();
+        if matches!(&self.bar, Some((k, _)) if *k == key) {
+            return;
+        }
+        let s = self.scale;
+        let mut p = pm(light.width(), light.height());
+        let src = Source { pix: light, x: 0.0, y: 0.0, k: 1.0 };
+        if self.tab != TAB_TIMER {
+            liquid::draw(&mut p, &src, &self.bar_capsule(s, self.press.x), false);
+        }
+        let d = CLOSE_D * s;
+        let bend = self.bend();
+        let close = Capsule { cx: CLOSE_C.0 * s, cy: CLOSE_C.1 * s, w: d, h: d, mag: 1.0, bevel: 10.0 * s, bend: 0.8 * bend, chroma: 0.10 * bend, frost: 0.66, rim: 0.95, glow: 0.22, shade: 0.0, core: 0.0, prism: 0.0, shadow: 0.30, alpha: 1.0 };
+        liquid::draw(&mut p, &src, &close, false);
+        self.bar = Some((key, p));
+    }
+
+    /// The picture the droplet looks at: the panel, the pressed bar and the names of the tabs in the accent, drawn finer.
+    fn ensure_lens_src(&mut self) {
+        use std::hash::{Hash, Hasher};
+        self.ensure_strip();
+        let Some((key, real, light)) = &self.strip else { return };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, self.look.look.refract, self.look.look.accent).hash(&mut h);
+        let key = h.finish();
+        if matches!(&self.lens_src, Some((k, _)) if *k == key) {
+            return;
+        }
+        let s2 = self.scale * LENS_K;
+        let mut p = pm((PANEL_W * s2).round() as u32, (CHROME_H * s2).round() as u32);
+        let finer = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+        p.draw_pixmap(0, 0, real.as_ref(), &finer, Transform::from_scale(LENS_K, LENS_K), None);
+        liquid::draw(&mut p, &Source { pix: light, x: 0.0, y: 0.0, k: 1.0 / LENS_K }, &self.bar_capsule(s2, 1.0), false);
+        let ink = tab_ink(self.look.look.accent);
+        for (i, name) in TABS.iter().enumerate() {
+            let (tx, tw) = self.tabs[i];
+            let baseline = (BAR_CY + 7.0 + ASC * TAB_FONT - TAB_H / 2.0) * s2;
+            self.fonts.draw_center(&mut p, name, (tx + tw / 2.0) * s2, baseline, TAB_FONT * s2, [ink[0], ink[1], ink[2], 255], true);
+        }
+        self.lens_src = Some((key, p));
+    }
+
+    /// The droplet over the finished frame: lifted off the bar it magnifies what lies beneath, bends it at its rim and
+    /// splits the colours there. `left`, `top` = the corner of the panel in the frame.
+    fn draw_droplet(&mut self, out: &mut Pixmap, left: f32, top: f32, alpha: f32) {
+        let l = self.lift.x;
+        let dialog = self.tab == TAB_SITES && self.sites.dialog_visible();
+        if l <= 0.004 || !self.look.look.glass || self.tab == TAB_TIMER || dialog || !matches!(self.phase, Phase::Open | Phase::Closing) {
+            return;
+        }
+        self.ensure_lens_src();
+        let s = self.scale;
+        let up = l.clamp(0.0, 1.0);
+        let bend = self.bend();
+        // a drop stretches along the way it moves and gets thinner
+        let stretch = (self.lens_x.v.abs() * 0.016).min(18.0) * up;
+        let rest = BAR_H - 6.0;
+        let w = self.lens_w.x * (1.0 + 0.24 * l) + stretch;
+        let h = rest + (BAR_H * 1.38 - rest) * l - stretch * 0.22;
+        let drop = Capsule {
+            cx: left + self.lens_x.x * s,
+            cy: top + BAR_CY * s,
+            w: w * s,
+            h: h * s,
+            mag: 1.0 + 0.18 * up,
+            bevel: h * 0.40 * s,
+            bend: 0.80 * bend * up,
+            chroma: 0.30 * bend * up,
+            frost: 0.0,
+            rim: 0.9 * up,
+            glow: 0.07,
+            shade: 0.42 * up,
+            core: BAR_H / 2.0 * s,
+            prism: 0.45 * up,
+            shadow: 0.28 * up,
+            alpha: alpha * (l * 3.0).min(1.0),
+        };
+        let Some((_, p)) = &self.lens_src else { return };
+        liquid::draw(out, &Source { pix: p, x: left, y: top, k: LENS_K }, &drop, true);
     }
 
     /// The "Текст" button on its own picture: `LB_PAD` of room all around it (it grows and overshoots a little).

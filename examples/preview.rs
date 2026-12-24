@@ -875,6 +875,78 @@ fn look(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32
     save("66_player_accent", app);
 }
 
+/// The droplet on the tab bar: a click far away, then a drag along the bar.
+fn droplet(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32, Option<(i32, i32)>), center: (i32, i32), raw: &[u8]) {
+    app.collapse();
+    run(app, 1.0, None);
+    app.set_media(MediaState { active: true, playing: true, title: "Blinding Lights".into(), artist: "The Weeknd".into(), position_ms: 62_000, duration_ms: 200_000, ..MediaState::default() });
+    app.set_cover(Some(fake_cover()));
+    run(app, 0.6, None);
+    app.pointer_down(center.0, center.1);
+    app.pointer_up(center.0, center.1);
+    let req = app.take_backdrop_request().unwrap();
+    app.provide_backdrop(raw, req.w as usize, req.h as usize);
+    run(app, 1.0, Some(center));
+    let music = app.tab_point(0);
+    app.pointer_move(music.0, music.1);
+    app.pointer_down(music.0, music.1);
+    app.pointer_up(music.0, music.1);
+    run(app, 1.2, Some((music.0, music.1 + 200)));
+    save("80_bar_rest", app);
+    // hold a tab down: the droplet lifts off the bar
+    let p = app.tab_point(1);
+    app.pointer_move(p.0, p.1);
+    app.pointer_down(p.0, p.1);
+    for (k, secs) in [0.05, 0.07, 0.13, 0.25].iter().enumerate() {
+        run(app, *secs, Some(p));
+        save(&format!("81_lift_{}", k + 1), app);
+    }
+    // how long a frame takes while the droplet moves (the bar and the droplet are drawn anew)
+    {
+        let (a, b) = (app.tab_point(1), app.tab_point(8));
+        let (mut total, mut worst, n) = (std::time::Duration::ZERO, std::time::Duration::ZERO, 120u32);
+        for k in 0..n {
+            let x = a.0 + (b.0 - a.0) * (k % 40) as i32 / 40;
+            app.pointer_move(x, a.1);
+            let t = std::time::Instant::now();
+            app.tick(1.0 / 60.0, Some((x, a.1)));
+            let _ = app.render();
+            let d = t.elapsed();
+            total += d;
+            worst = worst.max(d);
+        }
+        eprintln!("droplet drag: avg {:?}, worst {:?} per frame", total / n, worst);
+        app.pointer_move(p.0, p.1);
+        run(app, 0.6, Some(p));
+    }
+    // drag it along the bar
+    let z = app.tab_point(6);
+    for k in 1..=24 {
+        let x = p.0 + (z.0 - p.0) * k / 24;
+        app.pointer_move(x, p.1);
+        run(app, 1.0 / 60.0, Some((x, p.1)));
+        if k % 6 == 0 {
+            save(&format!("82_drag_{}", k / 6), app);
+        }
+    }
+    run(app, 0.3, Some(z));
+    save("82_drag_still", app);
+    app.pointer_up(z.0, z.1);
+    for (k, secs) in [0.08, 0.1, 0.14, 0.2, 0.5].iter().enumerate() {
+        run(app, *secs, Some(z));
+        save(&format!("83_land_{}", k + 1), app);
+    }
+    // a click far away
+    let far = app.tab_point(0);
+    app.pointer_move(far.0, far.1);
+    app.pointer_down(far.0, far.1);
+    app.pointer_up(far.0, far.1);
+    for (k, secs) in [0.08, 0.06, 0.08, 0.12, 0.2].iter().enumerate() {
+        run(app, *secs, Some(far));
+        save(&format!("84_click_{}", k + 1), app);
+    }
+}
+
 fn more(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32, Option<(i32, i32)>), center: (i32, i32), raw: &[u8]) {
     use dynamic_island::moreview::MoreHit;
     use dynamic_island::timerview::TimerHit;
@@ -1131,5 +1203,6 @@ fn main() {
     weather(&mut app, &save, &run);
     look(&mut app, &save, &run);
     more(&mut app, &save, &run, center, &raw);
+    droplet(&mut app, &save, &run, center, &raw);
     eprintln!("done");
 }

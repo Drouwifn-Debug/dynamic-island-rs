@@ -71,7 +71,7 @@ pub fn prepare_with(raw: &[u8], w: usize, h: usize, hole: Option<Hole>, down: us
         }
     }
     for _ in 0..passes {
-        small = box_blur_1(&small, ow, oh);
+        small = box_blur::<3>(&small, ow, oh, 1);
     }
 
     // the colour, and the mean brightness for the tint
@@ -89,26 +89,91 @@ pub fn prepare_with(raw: &[u8], w: usize, h: usize, hole: Option<Hole>, down: us
     Some(Snapshot { w: ow, h: oh, rgba: out, luma: (sum / (ow * oh) as f64 / 255.0) as f32 })
 }
 
-fn box_blur_1(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+/// A box blur of radius `r` over `CH` interleaved channels with the edge pixels repeated. Running sums: a pass costs the
+/// same whatever the radius.
+fn box_blur<const CH: usize>(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let n = (2 * r + 1) as f32;
+    let clamp = |v: isize, len: usize| v.clamp(0, len as isize - 1) as usize;
+    let r = r as isize;
     let mut tmp = vec![0f32; src.len()];
     for y in 0..h {
+        let row = &src[y * w * CH..(y + 1) * w * CH];
+        let mut sum = [0f32; CH];
+        for i in -r..=r {
+            let x = clamp(i, w);
+            for c in 0..CH {
+                sum[c] += row[x * CH + c];
+            }
+        }
         for x in 0..w {
-            let xl = x.saturating_sub(1);
-            let xr = (x + 1).min(w - 1);
-            for c in 0..3 {
-                tmp[(y * w + x) * 3 + c] = (src[(y * w + xl) * 3 + c] + src[(y * w + x) * 3 + c] + src[(y * w + xr) * 3 + c]) / 3.0;
+            let (add, sub) = (clamp(x as isize + r + 1, w), clamp(x as isize - r, w));
+            for c in 0..CH {
+                tmp[(y * w + x) * CH + c] = sum[c] / n;
+                sum[c] += row[add * CH + c] - row[sub * CH + c];
             }
         }
     }
+    // down the columns, a whole row of sums at a time
     let mut out = vec![0f32; src.len()];
+    let len = w * CH;
+    let mut sums = vec![0f32; len];
+    for i in -r..=r {
+        let y = clamp(i, h);
+        for (s, v) in sums.iter_mut().zip(&tmp[y * len..(y + 1) * len]) {
+            *s += v;
+        }
+    }
     for y in 0..h {
-        let yu = y.saturating_sub(1);
-        let yd = (y + 1).min(h - 1);
-        for x in 0..w {
-            for c in 0..3 {
-                out[(y * w + x) * 3 + c] = (tmp[(yu * w + x) * 3 + c] + tmp[(y * w + x) * 3 + c] + tmp[(yd * w + x) * 3 + c]) / 3.0;
-            }
+        for (o, s) in out[y * len..(y + 1) * len].iter_mut().zip(&sums) {
+            *o = s / n;
+        }
+        let (add, sub) = (clamp(y as isize + r + 1, h), clamp(y as isize - r, h));
+        for x in 0..len {
+            sums[x] += tmp[add * len + x] - tmp[sub * len + x];
         }
     }
     out
+}
+
+/// A softer copy of a snapshot: `passes` box blurs of radius `r`.
+pub fn soften(s: &Snapshot, r: usize, passes: usize) -> Snapshot {
+    let mut v: Vec<f32> = s.rgba.iter().map(|&b| b as f32).collect();
+    for _ in 0..passes {
+        v = box_blur::<4>(&v, s.w, s.h, r);
+    }
+    Snapshot { w: s.w, h: s.h, rgba: v.iter().map(|&f| (f + 0.5).min(255.0) as u8).collect(), luma: s.luma }
+}
+
+/// Frosts a premultiplied RGBA picture in place: `passes` box blurs of radius `r`, and `sat` times the colour.
+pub fn frost_rgba(rgba: &mut [u8], w: usize, h: usize, r: usize, passes: usize, sat: f32) {
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return;
+    }
+    let mut v: Vec<f32> = rgba[..w * h * 4].iter().map(|&b| b as f32).collect();
+    for _ in 0..passes {
+        v = box_blur::<4>(&v, w, h, r);
+    }
+    for (d, p) in rgba.chunks_exact_mut(4).zip(v.chunks_exact(4)) {
+        let l = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+        for c in 0..3 {
+            // premultiplied: a colour stays within its alpha (the running sums may leave it a hair below zero)
+            d[c] = (l + (p[c] - l) * sat).min(p[3]).max(0.0).round() as u8;
+        }
+        d[3] = (p[3] + 0.5).min(255.0) as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blur_keeps_a_flat_picture_and_spreads_a_dot() {
+        let flat = vec![7f32; 10 * 6 * 3];
+        assert!(box_blur::<3>(&flat, 10, 6, 4).iter().all(|v| (v - 7.0).abs() < 1e-3));
+        let mut dot = vec![0f32; 9 * 9];
+        dot[4 * 9 + 4] = 9.0;
+        let out = box_blur::<1>(&dot, 9, 9, 1);
+        assert!((out[4 * 9 + 4] - 1.0).abs() < 1e-4 && (out[3 * 9 + 3] - 1.0).abs() < 1e-4 && out[2 * 9 + 4].abs() < 1e-4);
+    }
 }

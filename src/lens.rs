@@ -3,10 +3,11 @@
 //!  * near the edge the picture is bent (refraction): straight lines bend, the surroundings are pulled into the rim;
 //!  * the three colour channels are bent a little differently (dispersion): a fine colour fringe on the rim;
 //!  * the flat middle is magnified a little (the glass is thick);
+//!  * the thick edge is clear and the middle is frosted: with a second, softer snapshot the picture goes soft inwards;
 //!  * a light from the top left puts a glint on the rim facing it, a weaker one on the opposite side, the rim glows.
 //!
 //! The glass is computed ONCE for the shape of the open panel (the spring only uncovers the finished picture), so nothing
-//! is calculated per frame. It is a port of the C# lens of the PowerShell version (same maths, same look).
+//! is calculated per frame. The maths of the bend comes from the C# lens of the PowerShell version.
 
 /// A snapshot of the screen behind the glass: straight-alpha RGBA, alpha is always 255.
 pub struct Snapshot {
@@ -37,7 +38,7 @@ impl Default for LensParams {
     fn default() -> Self {
         let (lx, ly) = (-0.55f32, -0.83f32);
         let n = (lx * lx + ly * ly).sqrt();
-        LensParams { strength: 0.85, bevel_px: 15.0, chroma: 0.12, mag: 0.05, gloss: 0.9, light: (lx / n, ly / n) }
+        LensParams { strength: 0.85, bevel_px: 15.0, chroma: 0.18, mag: 0.05, gloss: 0.9, light: (lx / n, ly / n) }
     }
 }
 
@@ -62,8 +63,11 @@ struct Job {
 }
 
 /// Draws the glass of the given shape (snapshot pixels) and returns it as premultiplied RGBA, `snap.w * snap.h * 4` bytes.
-pub fn render_lens(snap: &Snapshot, p: &LensParams, left: f32, top: f32, width: f32, height: f32, radius: f32) -> Vec<u8> {
+/// `soft` (same size as `snap`) is what the flat middle shows.
+#[allow(clippy::too_many_arguments)]
+pub fn render_lens(snap: &Snapshot, soft: Option<&Snapshot>, p: &LensParams, left: f32, top: f32, width: f32, height: f32, radius: f32) -> Vec<u8> {
     let (bw, bh) = (snap.w, snap.h);
+    let soft = soft.filter(|s| s.w == bw && s.h == bh);
     let mut out = vec![0u8; bw * bh * 4];
     if bw < 8 || bh < 8 || width < 4.0 || height < 4.0 {
         return out;
@@ -111,7 +115,7 @@ pub fn render_lens(snap: &Snapshot, p: &LensParams, left: f32, top: f32, width: 
     let region = &mut out[y0 * bw * 4..y1 * bw * 4];
     if threads == 1 || rows < 32 {
         for (i, row) in region.chunks_mut(bw * 4).enumerate() {
-            shade_row(snap, &job, &prof, y0 + i, x0, x1, row);
+            shade_row(snap, soft, &job, &prof, y0 + i, x0, x1, row);
         }
     } else {
         std::thread::scope(|sc| {
@@ -120,7 +124,7 @@ pub fn render_lens(snap: &Snapshot, p: &LensParams, left: f32, top: f32, width: 
                 let prof = &prof;
                 sc.spawn(move || {
                     for (i, row) in chunk.chunks_mut(bw * 4).enumerate() {
-                        shade_row(snap, job, prof, y0 + bi * band + i, x0, x1, row);
+                        shade_row(snap, soft, job, prof, y0 + bi * band + i, x0, x1, row);
                     }
                 });
             }
@@ -129,7 +133,8 @@ pub fn render_lens(snap: &Snapshot, p: &LensParams, left: f32, top: f32, width: 
     out
 }
 
-fn shade_row(snap: &Snapshot, j: &Job, prof: &[f32; 257], y: usize, x0: usize, x1: usize, row: &mut [u8]) {
+#[allow(clippy::too_many_arguments)]
+fn shade_row(snap: &Snapshot, soft: Option<&Snapshot>, j: &Job, prof: &[f32; 257], y: usize, x0: usize, x1: usize, row: &mut [u8]) {
     let py = y as f32 + 0.5 - j.cy;
     let qy = py.abs() - j.iy;
     let oy = qy.max(0.0);
@@ -159,6 +164,8 @@ fn shade_row(snap: &Snapshot, j: &Job, prof: &[f32; 257], y: usize, x0: usize, x
 
         let t = 1.0 - d * j.inv_b; // 1 on the very edge, 0 where the flat middle begins
         let (mut r, mut g, mut b);
+        // where the green (middle) colour is looked up
+        let (gx, gy);
         if t <= 0.0 {
             let sx = j.cx + (x as f32 + 0.5 - j.cx) * j.mg;
             let sy = j.cy + (y as f32 + 0.5 - j.cy) * j.mg;
@@ -166,6 +173,7 @@ fn shade_row(snap: &Snapshot, j: &Job, prof: &[f32; 257], y: usize, x0: usize, x
             r = c.0;
             g = c.1;
             b = c.2;
+            (gx, gy) = (sx, sy);
         } else {
             let t = t.min(1.0);
             let m = j.amp * prof[(t * 256.0) as usize];
@@ -180,6 +188,18 @@ fn shade_row(snap: &Snapshot, j: &Job, prof: &[f32; 257], y: usize, x0: usize, x
             r = sample_ch(snap, sxr, syr, j, 0);
             g = sample_ch(snap, sxg, syg, j, 1);
             b = sample_ch(snap, sxb, syb, j, 2);
+            (gx, gy) = (sxg, syg);
+        }
+
+        // frosted inwards, clear at the thick edge
+        if let Some(soft) = soft {
+            let w = crate::spring::smoothstep((d - j.bevel * 0.35) / (j.bevel * 1.2));
+            if w > 0.0 {
+                let c = sample3(soft, gx, gy, j);
+                r += (c.0 - r) * w;
+                g += (c.1 - g) * w;
+                b += (c.2 - b) * w;
+            }
         }
 
         // glints and the glow of the rim
