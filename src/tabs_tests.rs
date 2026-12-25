@@ -3,6 +3,7 @@
 use crate::calendar::{stamp, Now};
 use crate::field::{Key, Mods};
 use crate::ics::IcsEvent;
+use crate::liveglass::LivePic;
 use crate::media::Cmd;
 use crate::moreview::MoreHit;
 use crate::timerview::TimerHit;
@@ -823,4 +824,65 @@ fn opened_by_the_hotkey_it_waits_for_the_pointer() {
     app.toggle();
     run(&mut app, 1.0, away);
     assert_eq!(app.phase(), Phase::Collapsed);
+}
+
+/// A live picture of one colour, of the part of the screen the island asks for.
+fn flat_live(app: &App, rgb: [u8; 3]) -> LivePic {
+    let (x, y, w, h) = app.live_area().expect("the glass is on");
+    let bgra = [rgb[2], rgb[1], rgb[0], 255].iter().copied().cycle().take((w * h * 4) as usize).collect();
+    LivePic { x, y, w: w as usize, h: h as usize, bgra }
+}
+
+/// Red, green and blue of the frame at a point of the screen.
+fn seen(app: &mut App, p: (i32, i32)) -> [u8; 3] {
+    let f = app.render();
+    let o = (((p.1 - f.y) * f.w as i32 + p.0 - f.x) * 4) as usize;
+    [f.bgra[o + 2], f.bgra[o + 1], f.bgra[o]]
+}
+
+#[test]
+fn live_pictures_show_through_the_pill_and_open_the_panel() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let (pill, away) = ((960, 24), (100, 900));
+    // the pill is watched with a little room around it
+    let (x, y, w, h) = app.live_area().unwrap();
+    assert!(x < 900 && x + w > 1020 && y == 0 && h >= 44 && w < 400 && h < 100, "{x} {y} {w} {h}");
+    for rgb in [[220u8, 30, 30], [30, 30, 220]] {
+        let pic = flat_live(&app, rgb);
+        app.provide_live(pic);
+        run(&mut app, 0.6, away);
+        let c = seen(&mut app, pill);
+        let (main, other) = if rgb[0] > 100 { (c[0], c[2]) } else { (c[2], c[0]) };
+        assert!(main > 90 && main > other.saturating_add(50), "{rgb:?} {c:?}");
+    }
+    // a click: the live picture of the place of the panel opens it, no still picture is waited for
+    click(&mut app, pill);
+    assert!(app.take_backdrop_request().is_some());
+    let (_, _, w, h) = app.live_area().unwrap();
+    assert!(w >= 660 && h >= 520, "{w} {h}");
+    let pic = flat_live(&app, [30, 200, 30]);
+    app.provide_live(pic);
+    assert_eq!(app.phase(), Phase::Opening);
+    run(&mut app, 1.5, pill);
+    assert_eq!(app.phase(), Phase::Open);
+    let c = seen(&mut app, (960 - 320, 300));
+    assert!(c[1] > c[0].saturating_add(30) && c[1] > c[2].saturating_add(30), "{c:?}");
+    // what moves under the open panel is seen at once
+    let pic = flat_live(&app, [200, 30, 200]);
+    app.provide_live(pic);
+    run(&mut app, 0.2, pill);
+    let c = seen(&mut app, (960 - 320, 300));
+    assert!(c[0] > c[1].saturating_add(30) && c[2] > c[1].saturating_add(30), "{c:?}");
+    // with the glass off nothing is watched and a late picture is dropped
+    app.collapse();
+    run(&mut app, 2.0, away);
+    let late = flat_live(&app, [220, 30, 30]);
+    app.load_look(|n| (n == "glass").then(|| "0".to_string()));
+    assert_eq!(app.live_area(), None);
+    app.provide_live(late);
+    run(&mut app, 0.5, away);
+    let c = seen(&mut app, pill);
+    assert!(c.iter().all(|v| *v < 60), "{c:?}");
 }

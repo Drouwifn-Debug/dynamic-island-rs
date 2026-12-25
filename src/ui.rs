@@ -14,6 +14,7 @@ use crate::draw::*;
 use crate::field::{Key, Mods};
 use crate::lens::{render_lens, LensParams};
 use crate::liquid::{self, Capsule, Source};
+use crate::liveglass::{self, Area, LiveGlass, LivePic};
 use crate::lyrics::{LyrRequest, LyrResult};
 use crate::lookview::{Look, LookEvent, LookHit, LookView};
 use crate::lyrview::LyrView;
@@ -362,6 +363,8 @@ pub struct App {
     /// the glass of the bar and the close button (with their shadows), and the picture the droplet looks at
     bar: Option<(u64, Pixmap)>,
     lens_src: Option<(u64, Pixmap)>,
+    /// the strip with the tabs is dark: its labels are written light
+    bar_dark: bool,
     sec_a: Tween,
     sec_dy: Tween,
     // the tab "Система"
@@ -452,9 +455,21 @@ pub struct App {
     volume_known: bool,
     pill: Pill,
     pill_hover: bool,
+    /// nothing is written on the pill (its live glass is clearer then)
+    pill_bare: bool,
     pill_pressed: bool,
 
     glass: Option<Glass>,
+    /// live glass: pictures of the screen under the island keep coming, the glass of the shape of now is made from them
+    live: Option<LivePic>,
+    live_id: u32,
+    live_glass: Option<(u64, Area, LiveGlass)>,
+    /// how bright it is under the island (0..1): the tint follows it
+    live_luma: f32,
+    /// the strip with the tabs is made from a newer picture at most every 0.1 s
+    strip_stale: bool,
+    strip_at: f32,
+    strip_epoch: u32,
     cache: Option<(u64, Pixmap)>,
     panel: Option<(u64, Pixmap)>,
     cover_shadow: Option<(u32, Pixmap)>,
@@ -529,6 +544,34 @@ fn tab_ink(accent: [u8; 3]) -> [u8; 3] {
             return [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8];
         }
         v *= 0.95;
+    }
+}
+
+/// The colour of the open tab on a dark strip: the accent, made light; a grey or white accent gives white.
+fn tab_ink_light(accent: [u8; 3]) -> [u8; 3] {
+    let f = |v: u8| v as f32 / 255.0;
+    let (h, sat, v) = theme::rgb_to_hsv(f(accent[0]), f(accent[1]), f(accent[2]));
+    if sat < 0.3 || v < 0.3 {
+        return [255, 255, 255];
+    }
+    let (r, g, b) = theme::hsv_to_rgb(h, sat.min(0.55), 1.0);
+    [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8]
+}
+
+/// The mean brightness (0..1) of a part of an opaque RGBA picture.
+fn luma_of(p: &Pixmap, x0: u32, y0: u32, x1: u32, y1: u32) -> f32 {
+    let (mut sum, mut n) = (0u64, 0u64);
+    for y in (y0..y1.min(p.height())).step_by(3) {
+        for x in (x0..x1.min(p.width())).step_by(5) {
+            let c = &p.data()[((y * p.width() + x) * 4) as usize..][..3];
+            sum += 77 * c[0] as u64 + 150 * c[1] as u64 + 29 * c[2] as u64;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        0.0
+    } else {
+        sum as f32 / (n as f32 * 256.0 * 255.0)
     }
 }
 
@@ -624,6 +667,7 @@ impl App {
             strip: None,
             bar: None,
             lens_src: None,
+            bar_dark: true,
             sec_a: Tween::new(1.0),
             sec_dy: Tween::new(0.0),
             sys: SysView::new(),
@@ -691,8 +735,16 @@ impl App {
             volume_known: false,
             pill: Pill::new(),
             pill_hover: false,
+            pill_bare: true,
             pill_pressed: false,
             glass: None,
+            live: None,
+            live_id: 0,
+            live_glass: None,
+            live_luma: 0.5,
+            strip_stale: false,
+            strip_at: -1.0,
+            strip_epoch: 0,
             cache: None,
             panel: None,
             cover_shadow: None,
@@ -1337,6 +1389,112 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------ live glass
+
+    /// The glass follows the screen under the island: it is on, and pictures of the screen are coming.
+    fn live_on(&self) -> bool {
+        self.look.look.glass && self.live.is_some()
+    }
+
+    /// Where the platform has to watch the screen (x, y, width, height in physical pixels). `None` = nowhere: the glass
+    /// is off.
+    pub fn live_area(&self) -> Option<(i32, i32, i32, i32)> {
+        if !self.look.look.glass {
+            return None;
+        }
+        let s = self.scale;
+        let (cx, top) = self.anchor();
+        let tall = self.big || self.phase != Phase::Collapsed;
+        let (w, h) = if tall { (PANEL_W * s, PANEL_H * s) } else { (self.w.x.max(self.w.target) * s, self.h.x.max(self.h.target) * s) };
+        // room for what the edge of the glass pulls in
+        let m = liveglass::reach(h, s).ceil();
+        let (sx, sy, sw, sh) = self.screen;
+        // whole steps of 16 and 8 pixels, so that a swelling pill does not resize the magnifier at every frame
+        let w = ((w + 2.0 * m) / 16.0).ceil() as i32 * 16;
+        let x0 = (cx.round() as i32 - w / 2).max(sx);
+        let y0 = ((top - m).floor() as i32).max(sy);
+        let h = ((top + h + m).ceil() as i32 - y0 + 7) / 8 * 8;
+        Some((x0, y0, w.min(sx + sw - x0), h.min(sy + sh - y0)))
+    }
+
+    /// How often the picture may change (ms): the pill follows the screen at once, the open panel 30 times a second.
+    pub fn live_pace(&self) -> u32 {
+        if self.big || self.phase != Phase::Collapsed {
+            33
+        } else {
+            16
+        }
+    }
+
+    /// A new picture of the screen under the island (the island itself is not in it).
+    pub fn provide_live(&mut self, pic: LivePic) {
+        if !self.look.look.glass {
+            return;
+        }
+        let first = self.live.is_none();
+        self.live = Some(pic);
+        self.live_id = self.live_id.wrapping_add(1);
+        self.strip_stale = true;
+        self.follow_light();
+        if first {
+            // the tint and the colour of the song are lighter over live glass
+            self.retint(0.2, false);
+            self.rewash();
+        }
+        if self.phase == Phase::Wait && self.live.as_ref().is_some_and(|p| p.covers(&self.panel_area())) {
+            self.grab = None;
+            self.glass = None;
+            self.glass_id = self.glass_id.wrapping_add(1);
+            self.begin_open();
+        }
+        self.dirty = true;
+    }
+
+    /// The open panel on the screen.
+    fn panel_area(&self) -> Area {
+        let s = self.scale;
+        let (cx, top) = self.anchor();
+        Area { x: cx - PANEL_W * s / 2.0, y: top, w: PANEL_W * s, h: PANEL_H * s, r: PANEL_R * s }
+    }
+
+    /// The tint follows the brightness under the island (where it is, or is opening to).
+    fn follow_light(&mut self) {
+        let a = if self.expanded || self.phase == Phase::Wait {
+            self.panel_area()
+        } else {
+            let s = self.scale;
+            let (cx, top) = self.anchor();
+            let (w, h) = (self.w.target * s, self.h.target * s);
+            Area { x: cx - w / 2.0, y: top, w, h, r: h / 2.0 }
+        };
+        let Some(l) = self.live.as_ref().and_then(|p| p.luma(&a)) else { return };
+        // small changes are not worth moving the tint
+        if (l - self.live_luma).abs() > 0.035 {
+            self.live_luma = l;
+            self.retint(0.18, false);
+        }
+    }
+
+    /// The live glass for the shape `a` (screen pixels), made again when the picture or the shape changed.
+    fn ensure_live_glass(&mut self, a: Area) {
+        use std::hash::{Hash, Hasher};
+        let Some(pic) = &self.live else { return };
+        let q4 = |v: f32| (v * 4.0).round() as i32;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.live_id, self.look.look.refract, self.scale.to_bits(), q4(a.x), q4(a.y), q4(a.w), q4(a.h), q4(a.r)).hash(&mut h);
+        let key = h.finish();
+        if matches!(&self.live_glass, Some((k, ..)) if *k == key) {
+            return;
+        }
+        // the picture does not have the whole shape yet (the pill swelled): the glass of a moment ago stays
+        if self.live_glass.is_some() && !pic.covers(&a) {
+            return;
+        }
+        if let Some(g) = liveglass::make(pic, &a, self.scale, self.look.look.refract) {
+            self.live_glass = Some((key, a, g));
+        }
+    }
+
     /// Makes the picture of the glass from the grab, as the settings say: the lens, plain frosted glass or nothing.
     fn build_glass(&mut self) {
         self.glass_id = self.glass_id.wrapping_add(1);
@@ -1534,7 +1692,7 @@ impl App {
 
     /// The picture behind the panel is there (for tests).
     pub fn has_glass(&self) -> bool {
-        self.glass.is_some()
+        self.glass.is_some() || self.live_on()
     }
 
     /// The tab "Вид" as the island knows it (for tests and the preview).
@@ -1573,6 +1731,8 @@ impl App {
                             self.bd.go(1.0, 0.26, Ease::Linear);
                         }
                     } else {
+                        self.live = None;
+                        self.live_glass = None;
                         self.bd.go(0.0, 0.16, Ease::Linear);
                     }
                     self.retint(0.26, false);
@@ -1581,8 +1741,11 @@ impl App {
                 LookEvent::Refract => {
                     if open {
                         self.glass_stale = true;
+                        self.strip_stale = true;
                     }
                 }
+                // the pictures of the strip with the tabs have the settings in their keys: they are drawn again by themselves
+                LookEvent::Bar => {}
                 LookEvent::Pill => self.pill_look(),
                 LookEvent::Save => self.look_save = true,
             }
@@ -1988,6 +2151,7 @@ impl App {
         self.sweep_x.go(820.0, 0.70, CubicOut);
         self.sweep_a.set(0.5);
         self.sweep_a.go(0.0, 0.70, Linear);
+        self.follow_light();
         self.retint(0.32, false);
         self.rewash();
         self.sync_glyph(false);
@@ -2306,6 +2470,7 @@ impl App {
         self.tune_all(0.40, 0.88);
         let (tw, th) = self.pill.size(false, false);
         self.aim(tw, th, th / 2.0);
+        self.follow_light();
         self.dirty = true;
     }
 
@@ -2334,8 +2499,21 @@ impl App {
         let g = (11.0 + m[1] as f32 * k).min(255.0).round();
         let b = (15.0 + m[2] as f32 * k).min(255.0).round();
         let closing = self.phase == Phase::Closing;
+        let live = self.live_on();
         let a = match &self.glass {
             _ if !l.glass => 255.0,
+            // live glass stays behind the tint all the time: denser the brighter it is under the island, clearer on the pill
+            _ if live => {
+                let al = (250.0 - 1.5 * l.alpha as f32).round().clamp(80.0, 246.0);
+                if self.expanded {
+                    (al * (0.50 + 0.42 * self.live_luma)).clamp(70.0, 236.0).round()
+                } else if self.phase == Phase::Collapsed && self.pill_bare {
+                    // nothing to read on it: almost clear glass, as the droplet of the phone
+                    (al * (0.10 + 0.22 * self.live_luma)).clamp(14.0, 80.0).round()
+                } else {
+                    (al * (0.34 + 0.52 * self.live_luma)).clamp(50.0, 206.0).round()
+                }
+            }
             // over the glass the transparency of the user; with the lens lighter over bright backdrops, denser over dark ones
             Some(gl) if self.expanded && !closing && !solid => {
                 let al = (250.0 - 1.5 * l.alpha as f32).round().clamp(80.0, 246.0);
@@ -2353,10 +2531,12 @@ impl App {
     /// The colour wash (two soft glows) shows with a theme or a cover, on the open panel and on the pill that plays music.
     fn rewash(&mut self) {
         let show = self.look.look.glass && (self.expanded || self.media.active);
+        // on the live pill less, so that what is under it shows
+        let amount = if self.expanded { 0.72 } else if self.live_on() { 0.36 } else { 0.6 };
         match self.base_tint() {
             Some(t) if show => {
                 self.wash_rgb = [t[0] as f32, t[1] as f32, t[2] as f32];
-                self.wash.go(if self.expanded { 0.72 } else { 0.6 }, 0.42, Ease::Linear);
+                self.wash.go(amount, 0.42, Ease::Linear);
             }
             _ => self.wash.go(0.0, 0.30, Ease::Linear),
         }
@@ -2636,6 +2816,12 @@ impl App {
             changed = true;
         }
         busy |= self.glass_stale;
+        if self.strip_stale && self.expanded && self.clock - self.strip_at >= 0.1 {
+            self.strip_stale = false;
+            self.strip_at = self.clock;
+            self.strip_epoch = self.strip_epoch.wrapping_add(1);
+            changed = true;
+        }
 
         // the tab "Звук": rows pop in, sliders thicken (the picture is drawn again when its key changes)
         if self.sound_wanted() {
@@ -2720,6 +2906,12 @@ impl App {
         self.pill.set_playing(self.media.playing);
         if self.pill.update(dt, pill_visible, pill_hover) {
             busy = true;
+        }
+        if self.pill.bare() != self.pill_bare {
+            self.pill_bare = !self.pill_bare;
+            if self.phase == Phase::Collapsed && self.live_on() {
+                self.retint(0.22, false);
+            }
         }
 
         match self.phase {
@@ -2830,7 +3022,7 @@ impl App {
         if self.dirty || self.busy {
             return Some(16);
         }
-        match self.phase {
+        let next = match self.phase {
             Phase::Open if self.tab == TAB_SYS && self.sys.live() => Some(33),
             Phase::Open if self.tab == TAB_MUSIC && self.lyr_on && self.media.playing && self.lyr.follows() => Some(100),
             Phase::Open if self.tab == TAB_TODO && self.todo.blinking() => Some(100),
@@ -2845,6 +3037,11 @@ impl App {
             Phase::Collapsed if self.timer.counting() => Some(100),
             Phase::Collapsed => None,
             _ => Some(16),
+        };
+        if self.strip_stale && self.phase == Phase::Open {
+            Some(next.map_or(100, |v| v.min(100)))
+        } else {
+            next
         }
     }
 
@@ -2880,7 +3077,7 @@ impl App {
         let cacheable = self.phase == Phase::Open && self.springs_settled() && !self.layers_anim();
         let key = if cacheable {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (self.content_key(), self.glass_id, fw, fh, ix.to_bits(), iy.to_bits()).hash(&mut h);
+            (self.content_key(), self.glass_id, self.live_on(), self.live_id, fw, fh, ix.to_bits(), iy.to_bits()).hash(&mut h);
             for v in self.tint.target() {
                 v.to_bits().hash(&mut h);
             }
@@ -2897,7 +3094,7 @@ impl App {
         let mut out = match cached {
             Some(p) => p,
             None => {
-                let p = self.build(fw, fh, shape);
+                let p = self.build(fw, fh, shape, (fx, fy));
                 self.cache = if cacheable { Some((key, p.clone())) } else { None };
                 p
             }
@@ -2938,7 +3135,7 @@ impl App {
             if plate > 0.003 {
                 (q(self.lens_x.x), q(self.lens_w.x)).hash(&mut h);
             }
-            (self.strip_key(), self.look.look.refract, self.look.look.accent).hash(&mut h);
+            (self.strip_key(), self.look.look.refract, self.look.look.accent, self.look.look.bar, self.look.look.bar_alpha).hash(&mut h);
         } else {
             (q(self.lens_x.x), q(self.lens_w.x)).hash(&mut h);
         }
@@ -3133,13 +3330,18 @@ impl App {
         }
     }
 
-    /// The shadow, then the island layer by layer.
-    fn build(&mut self, fw: u32, fh: u32, shape: Shape) -> Pixmap {
+    /// The shadow, then the island layer by layer. `origin` = the corner of the frame on the screen.
+    fn build(&mut self, fw: u32, fh: u32, shape: Shape, origin: (f32, f32)) -> Pixmap {
         let s = self.scale;
         let mut out = pm(fw, fh);
         let t_sh = std::time::Instant::now();
         compose::shadow(&mut out, shape, s);
         self.stats.shadow_ms += t_sh.elapsed().as_secs_f32() * 1000.0;
+        // the live glass of the shape of now (the strip with the tabs looks at it too)
+        let live = self.live_on();
+        if live {
+            self.ensure_live_glass(Area { x: origin.0 + shape.x, y: origin.1 + shape.y, w: shape.w, h: shape.h, r: shape.r });
+        }
         let content_a = self.content.v;
         if content_a > 0.003 {
             self.ensure_panel();
@@ -3159,8 +3361,9 @@ impl App {
         let pw = (PANEL_W * s).round();
         let left = (shape.x + shape.w * 0.5 - pw * 0.5).round() as i32;
         let top = shape.y.round() as i32;
-        let glass = match &self.glass {
-            Some(g) if self.bd.v > 0.002 => Some(GlassRef { pix: &g.pix, left, top, opacity: self.bd.v }),
+        let glass = match (&self.live_glass, &self.glass) {
+            (Some((_, _, g)), _) if live => Some(GlassRef { pix: &g.pix, left: g.left - origin.0 as i32, top: g.top - origin.1 as i32, opacity: 1.0 }),
+            (_, Some(g)) if self.bd.v > 0.002 => Some(GlassRef { pix: &g.pix, left, top, opacity: self.bd.v }),
             _ => None,
         };
         let mat = Material { glass, tint: self.tint.value(), wash: if self.wash.v > 0.004 { Some((self.wash_rgb, self.wash.v)) } else { None }, shine: if self.look.look.glass { 1.0 } else { 0.5 } };
@@ -3240,11 +3443,14 @@ impl App {
                 let jelly = lift.min(0.0);
                 let (w, h) = (self.lens_w.x * (1.0 - jelly * 0.5), (BAR_H - 6.0) * (1.0 + jelly * 1.2));
                 if let Some(p) = rrect((self.lens_x.x - w / 2.0) * s, (BAR_CY - h / 2.0) * s, w * s, h * s, h / 2.0 * s) {
-                    fill(pm, &p, [0, 0, 0, (24.0 * rest) as u8], None);
-                    stroke(pm, &p, [255, 255, 255, (90.0 * rest) as u8], 0.8 * s, false, None);
+                    // on a coloured strip the plate alone marks the open tab: it is a little stronger there
+                    let k = if self.bar_coloured() { 1.6 } else { 1.0 };
+                    let (plate, edge) = if self.bar_dark { ([255, 255, 255, (40.0 * k * rest) as u8], 64.0) } else { ([0, 0, 0, (24.0 * k * rest) as u8], 90.0) };
+                    fill(pm, &p, plate, None);
+                    stroke(pm, &p, [255, 255, 255, (edge * rest) as u8], 0.8 * s, false, None);
                 }
             }
-            let accent = tab_ink(self.look.look.accent);
+            let (ink, accent) = self.tab_inks();
             for (i, name) in TABS.iter().enumerate() {
                 let (tx, tw) = self.tabs[i];
                 let b = btn[7 + i];
@@ -3253,14 +3459,16 @@ impl App {
                 if b.hov.v > 0.003 && lift < 0.34 {
                     let h = BAR_H - 6.0;
                     if let Some(p) = rrect((cx - tw / 2.0) * s, (cy - h / 2.0) * s, tw * s, h * s, h / 2.0 * s) {
-                        fill(pm, &p, [0, 0, 0, (b.hov.v * 130.0) as u8], None);
+                        let shade = if self.bar_dark { [255, 255, 255, (b.hov.v * 180.0) as u8] } else { [0, 0, 0, (b.hov.v * 130.0) as u8] };
+                        fill(pm, &p, shade, None);
                     }
                 }
-                // dark ink; the open tab wears the accent once the droplet has landed (under the droplet it shows the accent)
+                // the ink; the open tab wears the accent once the droplet has landed (under the droplet it shows the accent)
                 let a = self.tab_a[i].v.clamp(0.0, 1.0) * (1.0 - lift * 2.0).clamp(0.0, 1.0);
-                let col = theme::mix3(INK, accent, a);
+                let col = theme::mix3(ink, accent, a);
+                let pale = if self.bar_dark { 188.0 } else { 236.0 };
                 let baseline = (cy + (7.0 + ASC * TAB_FONT - TAB_H / 2.0) * k) * s;
-                self.fonts.draw_center(pm, name, cx * s, baseline, TAB_FONT * k * s, [col[0], col[1], col[2], (236.0 + 19.0 * a) as u8], true);
+                self.fonts.draw_center(pm, name, cx * s, baseline, TAB_FONT * k * s, [col[0], col[1], col[2], (pale + (255.0 - pale) * a) as u8], true);
             }
         }
         // ---- close: the cross on its glass button
@@ -3271,7 +3479,8 @@ impl App {
                 fill(pm, &p, white(btn[1].hov.v * 1.6), None);
             }
         }
-        cross(pm, CLOSE_C.0 * s, CLOSE_C.1 * s, 3.8 * k * s, [INK[0], INK[1], INK[2], 230], 1.8 * k * s);
+        let ink = self.tab_inks().0;
+        cross(pm, CLOSE_C.0 * s, CLOSE_C.1 * s, 3.8 * k * s, [ink[0], ink[1], ink[2], 230], 1.8 * k * s);
     }
 
     /// Without liquid glass: white labels and a light plate under the open one, as in the old island.
@@ -3317,7 +3526,7 @@ impl App {
     fn strip_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.scale.to_bits(), self.glass_id, self.wash.target().to_bits()).hash(&mut h);
+        (self.scale.to_bits(), self.glass_id, self.strip_epoch, self.wash.target().to_bits(), self.look.look.bar_alpha).hash(&mut h);
         for v in self.tint.target().iter().chain(self.wash_rgb.iter()) {
             v.to_bits().hash(&mut h);
         }
@@ -3336,9 +3545,28 @@ impl App {
         let tint = self.tint.target();
         let wash = if self.wash.target() > 0.004 { Some((self.wash_rgb, self.wash.target())) } else { None };
         let shape = Shape { x: 0.0, y: 0.0, w: PANEL_W * s, h: PANEL_H * s, r: PANEL_R * s };
+        // what lies under it: the live glass of the whole panel, or the still picture of the moment it opened
+        let panel = self.panel_area();
+        let made;
+        let live = if self.live_on() {
+            match &self.live_glass {
+                // the glass of the frame, when the island is the panel
+                Some((_, a, g)) if (a.x - panel.x).abs() < 1.0 && (a.w - panel.w).abs() < 2.0 && (a.h - panel.h).abs() < 2.0 => Some(g),
+                _ => {
+                    made = self.live.as_ref().and_then(|p| liveglass::make(p, &panel, s, self.look.look.refract));
+                    made.as_ref()
+                }
+            }
+        } else {
+            None
+        };
+        let under = match live {
+            Some(g) => Some((&g.pix, g.left - panel.x.round() as i32, g.top - panel.y.round() as i32)),
+            None => self.glass.as_ref().map(|g| (&g.pix, 0, 0)),
+        };
         let picture = |alpha: f32| -> Pixmap {
             let mut p = pm(w, h);
-            let glass = self.glass.as_ref().map(|g| GlassRef { pix: &g.pix, left: 0, top: 0, opacity: 1.0 });
+            let glass = under.map(|(pix, left, top)| GlassRef { pix, left, top, opacity: 1.0 });
             let mat = Material { glass, tint: [tint[0], tint[1], tint[2], alpha], wash, shine: 1.0 };
             compose::compose(&mut p, shape, &mat, &[], None, s);
             // the composer writes in the order of Windows
@@ -3348,7 +3576,8 @@ impl App {
             p
         };
         let real = picture(tint[3]);
-        let mut light = picture(tint[3] * 0.45);
+        // the clearer the colour of the strip is set, the closer the strip keeps to the panel around it
+        let mut light = picture(tint[3] * (0.45 + 0.40 * self.look.look.bar_alpha.min(100) as f32 / 100.0));
         backdrop::frost_rgba(light.data_mut(), w as usize, h as usize, (3.0 * s).round() as usize, 2, 1.7);
         self.strip = Some((key, real, light));
         self.bar = None;
@@ -3360,11 +3589,38 @@ impl App {
         (self.look.look.refract as f32 / 85.0).min(1.2)
     }
 
+    /// The colour of the strip with the tabs and how much of it lies over the glass.
+    fn bar_paint(&self) -> ([u8; 3], f32) {
+        let l = self.look.look;
+        (l.bar_color(), ((100 - l.bar_alpha.min(100)) as f32 / 100.0).min(0.96))
+    }
+
+    /// The strip is visibly coloured (not white, black or grey): the accent would be lost on it.
+    fn bar_coloured(&self) -> bool {
+        let (c, k) = self.bar_paint();
+        let spread = c.iter().max().copied().unwrap_or(0) - c.iter().min().copied().unwrap_or(0);
+        spread > 70 && k >= 0.25
+    }
+
+    /// The ink of the labels on the strip and the one of the open tab.
+    fn tab_inks(&self) -> ([u8; 3], [u8; 3]) {
+        let ink = if self.bar_dark { [255, 255, 255] } else { INK };
+        let open = if self.bar_coloured() {
+            ink
+        } else if self.bar_dark {
+            tab_ink_light(self.look.look.accent)
+        } else {
+            tab_ink(self.look.look.accent)
+        };
+        (ink, open)
+    }
+
     /// The bar around the tabs in a picture of `s` pixels per DIP, grown a little by `press`.
     fn bar_capsule(&self, s: f32, press: f32) -> Capsule {
         let (first, last) = (self.tabs[0], self.tabs[self.tabs.len() - 1]);
         let (x0, x1) = (first.0 - BAR_PAD, last.0 + last.1 + BAR_PAD);
         let bend = self.bend();
+        let (tint, k) = self.bar_paint();
         Capsule {
             cx: (x0 + x1) / 2.0 * s,
             cy: BAR_CY * s,
@@ -3374,13 +3630,15 @@ impl App {
             bevel: 14.0 * s,
             bend: 0.9 * bend,
             chroma: 0.10 * bend,
-            frost: 0.66,
-            rim: 0.95,
-            glow: 0.22,
+            frost: k,
+            tint,
+            // the less colour, the quieter the rim and the shadow
+            rim: 0.5 + 0.45 * k,
+            glow: 0.12 + 0.1 * k,
             shade: 0.0,
             core: 0.0,
             prism: 0.0,
-            shadow: 0.32,
+            shadow: 0.16 + 0.16 * k,
             alpha: 1.0,
         }
     }
@@ -3389,7 +3647,8 @@ impl App {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let Some((key, _, light)) = &self.strip else { return };
-        (key, q(self.press.x), self.look.look.refract, self.tab == TAB_TIMER).hash(&mut h);
+        let (tint, k) = self.bar_paint();
+        (key, q(self.press.x), self.look.look.refract, self.tab == TAB_TIMER, tint, k.to_bits()).hash(&mut h);
         let key = h.finish();
         if matches!(&self.bar, Some((k, _)) if *k == key) {
             return;
@@ -3402,8 +3661,14 @@ impl App {
         }
         let d = CLOSE_D * s;
         let bend = self.bend();
-        let close = Capsule { cx: CLOSE_C.0 * s, cy: CLOSE_C.1 * s, w: d, h: d, mag: 1.0, bevel: 10.0 * s, bend: 0.8 * bend, chroma: 0.10 * bend, frost: 0.66, rim: 0.95, glow: 0.22, shade: 0.0, core: 0.0, prism: 0.0, shadow: 0.30, alpha: 1.0 };
+        let close = Capsule { cx: CLOSE_C.0 * s, cy: CLOSE_C.1 * s, w: d, h: d, mag: 1.0, bevel: 10.0 * s, bend: 0.8 * bend, chroma: 0.10 * bend, frost: k, tint, rim: 0.5 + 0.45 * k, glow: 0.12 + 0.1 * k, shade: 0.0, core: 0.0, prism: 0.0, shadow: 0.15 + 0.15 * k, alpha: 1.0 };
         liquid::draw(&mut p, &src, &close, false);
+        // light labels on a dark strip, dark ones on a light strip: by what is under the tabs with the colour over it
+        // (a little slack, so that a live picture of the screen does not make them flicker)
+        let under = luma_of(light, (self.tabs[0].0 * s) as u32, ((BAR_CY - 7.0) * s) as u32, ((self.tabs[TABS.len() - 1].0 + self.tabs[TABS.len() - 1].1) * s) as u32, ((BAR_CY + 7.0) * s) as u32);
+        let colour = (0.299 * tint[0] as f32 + 0.587 * tint[1] as f32 + 0.114 * tint[2] as f32) / 255.0;
+        let seen = under + (colour - under) * k;
+        self.bar_dark = seen < if self.bar_dark { 0.60 } else { 0.55 };
         self.bar = Some((key, p));
     }
 
@@ -3413,7 +3678,7 @@ impl App {
         self.ensure_strip();
         let Some((key, real, light)) = &self.strip else { return };
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (key, self.look.look.refract, self.look.look.accent).hash(&mut h);
+        (key, self.look.look.refract, self.look.look.accent, self.look.look.bar, self.look.look.bar_alpha, self.bar_dark).hash(&mut h);
         let key = h.finish();
         if matches!(&self.lens_src, Some((k, _)) if *k == key) {
             return;
@@ -3423,7 +3688,7 @@ impl App {
         let finer = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
         p.draw_pixmap(0, 0, real.as_ref(), &finer, Transform::from_scale(LENS_K, LENS_K), None);
         liquid::draw(&mut p, &Source { pix: light, x: 0.0, y: 0.0, k: 1.0 / LENS_K }, &self.bar_capsule(s2, 1.0), false);
-        let ink = tab_ink(self.look.look.accent);
+        let ink = self.tab_inks().1;
         for (i, name) in TABS.iter().enumerate() {
             let (tx, tw) = self.tabs[i];
             let baseline = (BAR_CY + 7.0 + ASC * TAB_FONT - TAB_H / 2.0) * s2;
@@ -3459,6 +3724,7 @@ impl App {
             bend: 0.80 * bend * up,
             chroma: 0.30 * bend * up,
             frost: 0.0,
+            tint: [255; 3],
             rim: 0.9 * up,
             glow: 0.07,
             shade: 0.42 * up,

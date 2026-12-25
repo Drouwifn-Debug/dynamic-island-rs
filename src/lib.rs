@@ -9,6 +9,7 @@ pub mod field;
 pub mod ics;
 pub mod lens;
 pub mod liquid;
+pub mod liveglass;
 pub mod lookview;
 pub mod lyrics;
 pub mod lyrview;

@@ -1,8 +1,10 @@
 //! Linux preview: renders the island over a fake desktop into PNG files (no window, no Windows needed).
 //!   cargo run --release --example preview -- <out_dir> [scale]
+//!   (ONLY_LIVE=1 in the environment: only the pictures of the live glass, with their timings)
 
 use dynamic_island::media::{Cmd, Cover, MediaState};
 use dynamic_island::pill::{Battery, Clock, IdleText, MusicText};
+use dynamic_island::liveglass::LivePic;
 use dynamic_island::lyrics::{LyrResult, LyrState};
 use dynamic_island::soundview::{MixItem, SoundView};
 use dynamic_island::sysview::SysSample;
@@ -989,11 +991,202 @@ fn more(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32
     run(app, 1.5, Some((100, 900)));
 }
 
+/// The desktop with a window that was dragged to (x, y): a light body with lines of text and a red title bar.
+fn with_window(desk: &(usize, usize, Vec<u8>), x0: i32, y0: i32, w: i32, h: i32, scale: f32) -> (usize, usize, Vec<u8>) {
+    let (dw, dh, mut px) = desk.clone();
+    for y in y0.max(0)..(y0 + h).min(dh as i32) {
+        for x in x0.max(0)..(x0 + w).min(dw as i32) {
+            let (u, v) = (((x - x0) as f32 / scale) as i32, ((y - y0) as f32 / scale) as i32);
+            let mut c = if v < 16 { [214u8, 68, 58] } else { [250, 250, 252] };
+            if v >= 22 && (v / 9) % 2 == 0 && u > 14 && u < (w as f32 / scale) as i32 - 30 - (v * 13 % 90) {
+                c = [40, 46, 70];
+            }
+            if (30..62).contains(&u) && v >= 16 {
+                c = [46, 160, 90];
+            }
+            let o = (y as usize * dw + x as usize) * 3;
+            px[o..o + 3].copy_from_slice(&c);
+        }
+    }
+    (dw, dh, px)
+}
+
+/// What the magnifier would give: the part of the desktop the island asks for, BGRA.
+fn picture(app: &App, desk: &(usize, usize, Vec<u8>)) -> LivePic {
+    let (x, y, w, h) = app.live_area().expect("the glass is on");
+    let mut bgra = vec![255u8; (w * h * 4) as usize];
+    for row in 0..h {
+        for col in 0..w {
+            let o = ((y + row) as usize * desk.0 + (x + col) as usize) * 3;
+            let d = ((row * w + col) * 4) as usize;
+            bgra[d..d + 3].copy_from_slice(&[desk.2[o + 2], desk.2[o + 1], desk.2[o]]);
+        }
+    }
+    LivePic { x, y, w: w as usize, h: h as usize, bgra }
+}
+
+fn stack(strips: &[image::RgbImage], path: String) {
+    let (sw, sh) = (strips[0].width(), strips[0].height());
+    let mut img = image::RgbImage::new(sw, (sh + 4) * strips.len() as u32 - 4);
+    for (i, st) in strips.iter().enumerate() {
+        image::imageops::replace(&mut img, st, 0, (i as u32 * (sh + 4)) as i64);
+    }
+    img.save(path).unwrap();
+}
+
+/// Live glass: a window is dragged under the pill and under the open panel, the glass follows it.
+fn live(desk: &(usize, usize, Vec<u8>), scale: f32, out: &str) {
+    let screen = (0, 0, desk.0 as i32, desk.1 as i32);
+    let mut app = App::new(fonts(), scale, screen);
+    app.auto_collapse = false;
+    let center = (desk.0 as i32 / 2, (24.0 * scale) as i32);
+    let s = |v: f32| (v * scale) as i32;
+    let step = |app: &mut App, d: &(usize, usize, Vec<u8>), secs: f32, cursor: Option<(i32, i32)>| {
+        for _ in 0..(secs * 60.0).round().max(1.0) as i32 {
+            let pic = picture(app, d);
+            app.provide_live(pic);
+            app.tick(1.0 / 60.0, cursor);
+            let _ = app.render();
+        }
+    };
+    let zoom = |app: &mut App, d: &(usize, usize, Vec<u8>)| {
+        let f = app.render();
+        let c = crop_pill(&composite(d, &f), scale);
+        image::imageops::resize(&c, c.width() * 2, c.height() * 2, image::imageops::FilterType::Triangle)
+    };
+
+    // the pill at rest: a window is dragged from the left to the right under it
+    let mut strips = Vec::new();
+    for x in [200.0, 440.0, 520.0, 600.0, 660.0, 900.0] {
+        let d = with_window(desk, s(x), s(4.0), s(220.0), s(200.0), scale);
+        step(&mut app, &d, 0.6, None);
+        strips.push(zoom(&mut app, &d));
+    }
+    stack(&strips, format!("{}/live_pill_rest.png", out));
+
+    // a track plays
+    app.set_media(MediaState { active: true, playing: true, title: "Blinding Lights".into(), artist: "The Weeknd".into(), position_ms: 62_000, duration_ms: 200_000, ..MediaState::default() });
+    app.set_cover(Some(fake_cover()));
+    let mut strips = Vec::new();
+    for (x, hover) in [(200.0, false), (560.0, false), (560.0, true), (900.0, true)] {
+        let d = with_window(desk, s(x), s(4.0), s(220.0), s(200.0), scale);
+        step(&mut app, &d, 0.9, hover.then_some(center));
+        strips.push(zoom(&mut app, &d));
+    }
+    stack(&strips, format!("{}/live_pill_media.png", out));
+
+    // how long a frame of the pill takes when the picture changes at every frame
+    let mut total = std::time::Duration::ZERO;
+    for k in 0..120 {
+        let d = with_window(desk, s(400.0) + k * 3, s(4.0), s(220.0), s(200.0), scale);
+        let pic = picture(&app, &d);
+        let t = std::time::Instant::now();
+        app.provide_live(pic);
+        app.tick(1.0 / 60.0, None);
+        let _ = app.render();
+        total += t.elapsed();
+    }
+    eprintln!("live pill: {:?} per new picture", total / 120);
+
+    // the panel opens over the window
+    let d = with_window(desk, s(330.0), s(30.0), s(360.0), s(240.0), scale);
+    step(&mut app, &d, 0.3, None);
+    app.pointer_down(center.0, center.1);
+    app.pointer_up(center.0, center.1);
+    assert!(app.take_backdrop_request().is_some());
+    let pic = picture(&app, &d);
+    app.provide_live(pic);
+    assert_eq!(app.phase(), Phase::Opening);
+    let save = |app: &mut App, d: &(usize, usize, Vec<u8>), name: &str| {
+        let f = app.render();
+        crop(&composite(d, &f), scale).save(format!("{}/{}.png", out, name)).unwrap();
+    };
+    let mut k = 0;
+    for i in 0..48 {
+        let pic = picture(&app, &d);
+        app.provide_live(pic);
+        app.tick(1.0 / 60.0, Some(center));
+        if [3, 8, 14, 47].contains(&i) {
+            k += 1;
+            save(&mut app, &d, &format!("live_open_{}", k));
+        }
+    }
+    step(&mut app, &d, 1.0, Some(center));
+    save(&mut app, &d, "live_panel_1");
+    let d = with_window(desk, s(620.0), s(120.0), s(360.0), s(240.0), scale);
+    step(&mut app, &d, 0.5, Some(center));
+    save(&mut app, &d, "live_panel_2");
+    let dark = (desk.0, desk.1, desk.2.iter().map(|v| v / 6).collect::<Vec<u8>>());
+    step(&mut app, &dark, 0.8, Some(center));
+    save(&mut app, &dark, "live_panel_dark");
+    let white = (desk.0, desk.1, desk.2.iter().map(|v| 225 + v / 9).collect::<Vec<u8>>());
+    step(&mut app, &white, 0.8, Some(center));
+    save(&mut app, &white, "live_panel_white");
+
+    // how long a frame of the open panel takes when the picture changes (the platform takes 30 a second)
+    let _ = app.take_stats();
+    let mut total = std::time::Duration::ZERO;
+    let mut worst = std::time::Duration::ZERO;
+    for k in 0..90 {
+        let d = with_window(desk, s(200.0) + k * 6, s(60.0), s(360.0), s(240.0), scale);
+        let pic = picture(&app, &d);
+        let t = std::time::Instant::now();
+        app.provide_live(pic);
+        app.tick(1.0 / 30.0, Some(center));
+        let _ = app.render();
+        let e = t.elapsed();
+        total += e;
+        worst = worst.max(e);
+    }
+    eprintln!("live panel: avg {:?}, worst {:?} per new picture", total / 90, worst);
+
+    let st = app.take_stats();
+    let n = st.frames.max(1) as f32;
+    eprintln!("  per frame: build {:.2} ms, rim {:.2} ms, shadow {:.2} ms; {} panels, {:.1} ms each; {} frames", st.build_ms / n, st.rim_ms / n, st.shadow_ms / n, st.panel_builds, st.panel_ms / st.panel_builds.max(1) as f32, st.frames);
+
+    // the strip with the tabs: its colour and transparency, on the second page of the glass card of the tab "Вид"
+    use dynamic_island::lookview::LookView;
+    let d = with_window(desk, s(620.0), s(30.0), s(360.0), s(240.0), scale);
+    let click = |app: &mut App, d: &(usize, usize, Vec<u8>), p: (i32, i32)| {
+        app.pointer_move(p.0, p.1);
+        app.pointer_down(p.0, p.1);
+        app.pointer_up(p.0, p.1);
+        step(app, d, 0.9, Some(p));
+    };
+    let tab = app.tab_point(8);
+    click(&mut app, &d, tab);
+    let p = app.section_point(app.look().page_at(1));
+    click(&mut app, &d, p);
+    save(&mut app, &d, "live_bar_page");
+    let bar = |app: &mut App, d: &(usize, usize, Vec<u8>)| {
+        let f = app.render();
+        image::imageops::crop_imm(&composite(d, &f), (desk.0 as u32 - s(680.0) as u32) / 2, 0, s(680.0) as u32, s(70.0) as u32).to_image()
+    };
+    let white = (desk.0, desk.1, desk.2.iter().map(|v| 225 + v / 9).collect::<Vec<u8>>());
+    let dark = (desk.0, desk.1, desk.2.iter().map(|v| v / 6).collect::<Vec<u8>>());
+    for (name, under) in [("live_bars", &d), ("live_bars_white", &white), ("live_bars_dark", &dark)] {
+        let mut strips = Vec::new();
+        for (colour, alpha) in [(0usize, 0.8f32), (0, 0.35), (0, 0.99), (1, 0.6), (1, 0.1), (3, 0.5), (4, 0.2), (6, 0.7)] {
+            let p = app.section_point(LookView::bar_at(colour));
+            click(&mut app, under, p);
+            let p = app.section_point(LookView::slider_at(2, alpha));
+            click(&mut app, under, p);
+            step(&mut app, under, 0.5, None);
+            strips.push(bar(&mut app, under));
+        }
+        stack(&strips, format!("{}/{}.png", out, name));
+    }
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "preview_out".into());
     let scale: f32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
     std::fs::create_dir_all(&out).unwrap();
     let desk = desktop(scale);
+    live(&desk, scale, &out);
+    if std::env::var_os("ONLY_LIVE").is_some() {
+        return;
+    }
     pills(&desk, scale, &out);
     let fonts = fonts();
     let screen = (0, 0, desk.0 as i32, desk.1 as i32);

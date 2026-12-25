@@ -144,6 +144,139 @@ pub fn soften(s: &Snapshot, r: usize, passes: usize) -> Snapshot {
     Snapshot { w: s.w, h: s.h, rgba: v.iter().map(|&f| (f + 0.5).min(255.0) as u8).collect(), luma: s.luma }
 }
 
+// ---- the fast way, for pictures that keep coming: whole numbers in four lanes a pixel, so that the loops vectorize
+
+/// The snapshot of a part of a live picture: `raw` is BGRA with `stride` pixels a row, the part starts at (`x0`, `y0`) and is
+/// `w` x `h`. It is reduced `down` times, blurred `passes` times with 1-2-1 and given `sat` times the colour.
+#[allow(clippy::too_many_arguments)]
+pub fn live(raw: &[u8], stride: usize, x0: usize, y0: usize, w: usize, h: usize, down: usize, passes: usize, sat: f32) -> Option<Snapshot> {
+    let down = down.max(1);
+    let (ow, oh) = (w / down, h / down);
+    if ow < 8 || oh < 8 || x0 + w > stride || raw.len() < (y0 + h) * stride * 4 {
+        return None;
+    }
+    let mut v = reduce(raw, stride, x0, y0, ow, oh, down);
+    smooth(&mut v, ow, oh, passes);
+    // the colour, and the mean brightness
+    let q = (sat * 256.0) as i32;
+    let mut rgba = vec![255u8; ow * oh * 4];
+    let mut sum = 0u64;
+    for (d, p) in rgba.chunks_exact_mut(4).zip(v.chunks_exact(4)) {
+        let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+        let l = (77 * r + 150 * g + 29 * b) >> 8;
+        d[0] = ((l + (((r - l) * q) >> 8) + 32) >> 6).clamp(0, 255) as u8;
+        d[1] = ((l + (((g - l) * q) >> 8) + 32) >> 6).clamp(0, 255) as u8;
+        d[2] = ((l + (((b - l) * q) >> 8) + 32) >> 6).clamp(0, 255) as u8;
+        sum += l as u64;
+    }
+    Some(Snapshot { w: ow, h: oh, rgba, luma: (sum as f64 / (ow * oh) as f64 / (64.0 * 255.0)) as f32 })
+}
+
+/// `soften` for live pictures: `passes` box blurs of radius `r`, in whole numbers.
+pub fn soften_fast(s: &Snapshot, r: usize, passes: usize) -> Snapshot {
+    let mut v: Vec<u16> = s.rgba.iter().map(|&b| (b as u16) << 6).collect();
+    for _ in 0..passes {
+        boxed(&mut v, s.w, s.h, r);
+    }
+    Snapshot { w: s.w, h: s.h, rgba: v.iter().map(|&x| ((x + 32) >> 6).min(255) as u8).collect(), luma: s.luma }
+}
+
+/// `down` x `down` pixels of a part of a BGRA picture become one: RGBX in 1/64 steps.
+fn reduce(raw: &[u8], stride: usize, x0: usize, y0: usize, ow: usize, oh: usize, down: usize) -> Vec<u16> {
+    let mut out = vec![0u16; ow * oh * 4];
+    let mut sums = vec![0u32; ow * 4];
+    // 64 / (down * down) in 1/65536
+    let k = (64u32 << 16) / (down * down) as u32;
+    for (oy, row) in out.chunks_exact_mut(ow * 4).enumerate() {
+        sums.fill(0);
+        for dy in 0..down {
+            let src = &raw[((y0 + oy * down + dy) * stride + x0) * 4..][..ow * down * 4];
+            for (s, block) in sums.chunks_exact_mut(4).zip(src.chunks_exact(down * 4)) {
+                for p in block.chunks_exact(4) {
+                    s[0] += p[2] as u32;
+                    s[1] += p[1] as u32;
+                    s[2] += p[0] as u32;
+                }
+            }
+        }
+        for (o, s) in row.iter_mut().zip(&sums) {
+            *o = ((*s * k + 32768) >> 16) as u16;
+        }
+    }
+    out
+}
+
+/// `passes` times the blur 1-2-1 across and down, the edge pixels repeated. `v` is `w` x `h` pixels of four lanes, each at
+/// most 255 * 64 (so that the sums stay within 16 bits).
+fn smooth(v: &mut [u16], w: usize, h: usize, passes: usize) {
+    let len = w * 4;
+    if w < 2 || h < 2 {
+        return;
+    }
+    let mut tmp = vec![0u16; v.len()];
+    for _ in 0..passes {
+        for (src, dst) in v.chunks_exact(len).zip(tmp.chunks_exact_mut(len)) {
+            for c in 0..4 {
+                dst[c] = (3 * src[c] + src[c + 4] + 2) >> 2;
+                dst[len - 4 + c] = (src[len - 8 + c] + 3 * src[len - 4 + c] + 2) >> 2;
+            }
+            for (((o, &a), &b), &c) in dst[4..len - 4].iter_mut().zip(&src[..len - 8]).zip(&src[4..len - 4]).zip(&src[8..]) {
+                *o = (a + 2 * b + c + 2) >> 2;
+            }
+        }
+        for (y, row) in v.chunks_exact_mut(len).enumerate() {
+            let (a, b, c) = (&tmp[y.saturating_sub(1) * len..][..len], &tmp[y * len..][..len], &tmp[(y + 1).min(h - 1) * len..][..len]);
+            for (((o, &a), &b), &c) in row.iter_mut().zip(a).zip(b).zip(c) {
+                *o = (a + 2 * b + c + 2) >> 2;
+            }
+        }
+    }
+}
+
+/// A box blur of radius `r` across and down over four lanes, the edge pixels repeated; running sums.
+fn boxed(v: &mut [u16], w: usize, h: usize, r: usize) {
+    if w == 0 || h == 0 || r == 0 {
+        return;
+    }
+    let len = w * 4;
+    let r = r as isize;
+    let k = (1u32 << 16) / (2 * r as u32 + 1);
+    let mean = |s: u32| ((s * k + 32768) >> 16) as u16;
+    let mut tmp = vec![0u16; v.len()];
+    for (src, dst) in v.chunks_exact(len).zip(tmp.chunks_exact_mut(len)) {
+        let at = |i: isize| i.clamp(0, w as isize - 1) as usize * 4;
+        let mut sum = [0u32; 4];
+        for i in -r..=r {
+            for c in 0..4 {
+                sum[c] += src[at(i) + c] as u32;
+            }
+        }
+        for x in 0..w {
+            let (add, sub) = (at(x as isize + r + 1), at(x as isize - r));
+            for c in 0..4 {
+                dst[x * 4 + c] = mean(sum[c]);
+                sum[c] = sum[c] + src[add + c] as u32 - src[sub + c] as u32;
+            }
+        }
+    }
+    let at = |i: isize| i.clamp(0, h as isize - 1) as usize * len;
+    let mut sums = vec![0u32; len];
+    for i in -r..=r {
+        for (s, &a) in sums.iter_mut().zip(&tmp[at(i)..][..len]) {
+            *s += a as u32;
+        }
+    }
+    for (y, row) in v.chunks_exact_mut(len).enumerate() {
+        for (o, &s) in row.iter_mut().zip(&sums) {
+            *o = mean(s);
+        }
+        let (add, sub) = (&tmp[at(y as isize + r + 1)..][..len], &tmp[at(y as isize - r)..][..len]);
+        for ((s, &a), &b) in sums.iter_mut().zip(add).zip(sub) {
+            *s = *s + a as u32 - b as u32;
+        }
+    }
+}
+
 /// Frosts a premultiplied RGBA picture in place: `passes` box blurs of radius `r`, and `sat` times the colour.
 pub fn frost_rgba(rgba: &mut [u8], w: usize, h: usize, r: usize, passes: usize, sat: f32) {
     if w == 0 || h == 0 || rgba.len() < w * h * 4 {
@@ -166,6 +299,38 @@ pub fn frost_rgba(rgba: &mut [u8], w: usize, h: usize, r: usize, passes: usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fast_snapshot_keeps_flat_colours_and_blurs_like_the_slow_one() {
+        // a flat BGRA picture stays flat: no drift from the rounding, whatever the reduction
+        let flat: Vec<u8> = [30u8, 140, 250, 255].iter().copied().cycle().take(64 * 48 * 4).collect();
+        for down in [1, 2, 4] {
+            let s = live(&flat, 64, 0, 0, 64, 48, down, 4, 1.0).unwrap();
+            assert!(s.rgba.chunks_exact(4).all(|p| p == [250, 140, 30, 255]), "{down}");
+            let soft = soften_fast(&s, 3, 3);
+            assert!(soft.rgba.chunks_exact(4).all(|p| p == [250, 140, 30, 255]), "{down}");
+        }
+        // a dot: 1-2-1 across and down
+        let mut dot = vec![0u16; 9 * 9 * 4];
+        dot[(4 * 9 + 4) * 4] = 1600;
+        smooth(&mut dot, 9, 9, 1);
+        assert_eq!([dot[(4 * 9 + 4) * 4], dot[(4 * 9 + 3) * 4], dot[(3 * 9 + 3) * 4], dot[(4 * 9 + 2) * 4]], [400, 200, 100, 0]);
+        // the running box blur gives what the float one gives
+        let noise: Vec<u8> = (0..40 * 30 * 4).map(|i: u32| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        let s = Snapshot { w: 40, h: 30, rgba: noise, luma: 0.5 };
+        let (a, b) = (soften_fast(&s, 4, 3), soften(&s, 4, 3));
+        assert!(a.rgba.iter().zip(&b.rgba).all(|(x, y)| x.abs_diff(*y) <= 1));
+        // a part of a wider picture: only its own pixels
+        let mut wide = vec![0u8; 100 * 20 * 4];
+        for y in 0..20 {
+            for x in 40..90 {
+                wide[(y * 100 + x) * 4..][..4].copy_from_slice(&[10, 20, 200, 255]);
+            }
+        }
+        let s = live(&wide, 100, 40, 2, 50, 16, 1, 2, 1.0).unwrap();
+        assert!((s.w, s.h) == (50, 16) && s.rgba.chunks_exact(4).all(|p| p == [200, 20, 10, 255]));
+        assert!(live(&wide, 100, 60, 0, 50, 16, 1, 0, 1.0).is_none() && live(&wide, 100, 0, 10, 50, 16, 1, 0, 1.0).is_none());
+    }
 
     #[test]
     fn blur_keeps_a_flat_picture_and_spreads_a_dot() {

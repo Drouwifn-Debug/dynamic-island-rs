@@ -309,6 +309,11 @@ impl Pill {
         self.shown
     }
 
+    /// Nothing is written on the pill: at rest, and the time is not asked for.
+    pub fn bare(&self) -> bool {
+        self.shown == Mode::Idle && self.text_a < 0.01
+    }
+
     /// Moves the animations. `visible` = the pill is on the screen (not hidden behind the open panel).
     /// Returns true while something moves in the picture.
     pub fn update(&mut self, dt: f32, visible: bool, hover: bool) -> bool {

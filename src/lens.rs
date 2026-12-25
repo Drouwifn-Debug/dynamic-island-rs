@@ -163,13 +163,16 @@ fn shade_row(snap: &Snapshot, soft: Option<&Snapshot>, j: &Job, prof: &[f32; 257
         };
 
         let t = 1.0 - d * j.inv_b; // 1 on the very edge, 0 where the flat middle begins
+        // frosted inwards, clear at the thick edge: how much of the soft picture is seen here
+        let frost = if soft.is_some() { crate::spring::smoothstep((d - j.bevel * 0.35) / (j.bevel * 1.2)) } else { 0.0 };
         let (mut r, mut g, mut b);
         // where the green (middle) colour is looked up
         let (gx, gy);
         if t <= 0.0 {
             let sx = j.cx + (x as f32 + 0.5 - j.cx) * j.mg;
             let sy = j.cy + (y as f32 + 0.5 - j.cy) * j.mg;
-            let c = sample3(snap, sx, sy, j);
+            // deep inside only the soft picture is seen (most pixels of a big shape)
+            let c = if frost >= 1.0 { (0.0, 0.0, 0.0) } else { sample3(snap, sx, sy, j) };
             r = c.0;
             g = c.1;
             b = c.2;
@@ -191,15 +194,11 @@ fn shade_row(snap: &Snapshot, soft: Option<&Snapshot>, j: &Job, prof: &[f32; 257
             (gx, gy) = (sxg, syg);
         }
 
-        // frosted inwards, clear at the thick edge
-        if let Some(soft) = soft {
-            let w = crate::spring::smoothstep((d - j.bevel * 0.35) / (j.bevel * 1.2));
-            if w > 0.0 {
-                let c = sample3(soft, gx, gy, j);
-                r += (c.0 - r) * w;
-                g += (c.1 - g) * w;
-                b += (c.2 - b) * w;
-            }
+        if let Some(soft) = soft.filter(|_| frost > 0.0) {
+            let c = sample3(soft, gx, gy, j);
+            r += (c.0 - r) * frost;
+            g += (c.1 - g) * frost;
+            b += (c.2 - b) * frost;
         }
 
         // glints and the glow of the rim

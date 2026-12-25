@@ -99,6 +99,8 @@ pub fn save_file(name: &str, text: &str) {
 }
 
 #[cfg(any(windows, fakewin))]
+mod magnifier;
+#[cfg(any(windows, fakewin))]
 mod mixer;
 #[cfg(any(windows, fakewin))]
 mod net;

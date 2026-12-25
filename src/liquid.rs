@@ -23,8 +23,10 @@ pub struct Capsule {
     pub bend: f32,
     /// colour dispersion at the edge
     pub chroma: f32,
-    /// white mixed into the picture (the frosting), 0..1
+    /// the colour `tint` laid over the picture (the frosting), 0..1
     pub frost: f32,
+    /// the colour of the frosting, red green blue
+    pub tint: [u8; 3],
     /// brightness of the rim, 0..1
     pub rim: f32,
     /// the soft light just inside the rim, 0..1
@@ -107,8 +109,9 @@ pub fn draw(dst: &mut Pixmap, src: &Source, c: &Capsule, bgra: bool) {
                 col[2] = sample(src, bx + nx * lo, by + ny * lo)[2];
             }
             if c.frost > 0.0 {
-                for v in col.iter_mut() {
-                    *v += (255.0 - *v) * c.frost;
+                let [r, g, b] = c.tint;
+                for (v, t) in col.iter_mut().zip([r as f32, g as f32, b as f32, 255.0]) {
+                    *v += (t - *v) * c.frost;
                 }
             }
             if c.shade > 0.0 {
@@ -211,7 +214,7 @@ mod tests {
     }
 
     fn plain(cx: f32, cy: f32, w: f32, h: f32) -> Capsule {
-        Capsule { cx, cy, w, h, mag: 1.0, bevel: 6.0, bend: 0.0, chroma: 0.0, frost: 0.0, rim: 0.0, glow: 0.0, shade: 0.0, core: 0.0, prism: 0.0, shadow: 0.0, alpha: 1.0 }
+        Capsule { cx, cy, w, h, mag: 1.0, bevel: 6.0, bend: 0.0, chroma: 0.0, frost: 0.0, tint: [255; 3], rim: 0.0, glow: 0.0, shade: 0.0, core: 0.0, prism: 0.0, shadow: 0.0, alpha: 1.0 }
     }
 
     #[test]
@@ -224,6 +227,15 @@ mod tests {
         // outside the capsule, and in the corner of its box, nothing
         assert_eq!(at(&out, 5, 20), [0, 0, 0, 0]);
         assert_eq!(at(&out, 21, 11), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_frost_takes_the_colour_of_the_tint() {
+        let src = filled(100, 40, |_, _| [100, 0, 0, 255]);
+        let mut out = Pixmap::new(100, 40).unwrap();
+        let c = Capsule { frost: 0.5, tint: [0, 200, 40], ..plain(50.0, 20.0, 60.0, 20.0) };
+        draw(&mut out, &Source { pix: &src, x: 0.0, y: 0.0, k: 1.0 }, &c, false);
+        assert_eq!(at(&out, 50, 20), [50, 100, 20, 255]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The window of the island: a layered, always-on-top window that is as big as the island (plus its shadow) and is
 //! moved / resized with every frame. Pixels with zero alpha let the mouse through, so the island never blocks anything.
 
-use super::{log, mixer, net, sys, winrt, MediaMsg};
+use super::{log, magnifier, mixer, net, sys, winrt, MediaMsg};
 use dynamic_island::backup;
 use dynamic_island::calendar::{days_from_civil, parts, stamp, Mins, Now};
 use dynamic_island::ics;
@@ -44,6 +44,8 @@ const WM_FRAME: u32 = WM_APP + 3;
 const WM_TRAY: u32 = WM_APP + 2;
 /// a dialog was asked for: it runs its own message loop, so it is opened while the state is not borrowed
 const WM_ASKED: u32 = WM_APP + 4;
+/// a new live picture of the screen under the island (the thread of the magnifier)
+const WM_LIVE: u32 = WM_APP + 5;
 const ASK_BACKUP: usize = 1;
 const ASK_RESTORE: usize = 2;
 const HOTKEY_ID: i32 = 1;
@@ -136,6 +138,8 @@ struct State {
     ics_due: Option<Instant>,
     /// hidden over a full screen program
     hidden: bool,
+    /// the live picture of what lies under the island (None: Windows does not give one)
+    live: Option<magnifier::Grabber>,
     dib: Dib,
     last: Instant,
     timer_ms: u32,
@@ -401,14 +405,28 @@ unsafe fn after(st: &mut State) {
     if let Some(now) = st.app.take_beep() {
         MessageBeep(if now { MB_ICONEXCLAMATION } else { MB_ICONASTERISK });
     }
+    // the screen under the island: where to watch it (nowhere while the island is hidden)
+    if let Some(g) = &st.live {
+        let area = if st.hidden { None } else { st.app.live_area() };
+        g.watch(area, st.app.live_pace());
+    }
     if let Some(req) = st.app.take_backdrop_request() {
         // keep the island above everything else, then look at what is behind it
         SetWindowPos(st.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        match capture(st.hwnd, req.x, req.y, req.w, req.h) {
-            Some(raw) => st.app.provide_backdrop(&raw, req.w as usize, req.h as usize),
-            None => {
-                log("screen grab failed: the panel opens without glass");
-                st.app.backdrop_failed()
+        // the live picture of where the panel opens opens it at once
+        if let (Some(g), Some(area)) = (&st.live, st.app.live_area()) {
+            if let Some(pic) = g.grab_now(area, st.app.live_pace(), Duration::from_millis(120)) {
+                st.app.provide_live(pic);
+            }
+        }
+        // without it, one still picture as before
+        if st.app.phase() == Phase::Wait {
+            match capture(st.hwnd, req.x, req.y, req.w, req.h) {
+                Some(raw) => st.app.provide_backdrop(&raw, req.w as usize, req.h as usize),
+                None => {
+                    log("screen grab failed: the panel opens without glass");
+                    st.app.backdrop_failed()
+                }
             }
         }
         st.last = Instant::now();
@@ -716,6 +734,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         // always release the pacer, even if this frame cannot be drawn right now
         PACE_PENDING.store(false, Ordering::Release);
     }
+    if msg == WM_LIVE {
+        // and the magnifier: the next picture may be announced again
+        magnifier::POSTED.store(false, Ordering::Release);
+    }
     if msg == WM_DESTROY {
         tray_remove(hwnd);
         RemoveClipboardFormatListener(hwnd);
@@ -875,6 +897,16 @@ unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) 
         WM_FRAME => {
             if st.timer_ms == PACED {
                 frame(st);
+            }
+            Some(0)
+        }
+        WM_LIVE => {
+            if let Some(pic) = st.live.as_ref().and_then(|g| g.take()) {
+                st.app.provide_live(pic);
+                // while frames are paced by the screen the next one shows it
+                if st.timer_ms != PACED {
+                    frame(st);
+                }
             }
             Some(0)
         }
@@ -1282,6 +1314,7 @@ pub fn run() {
         if AddClipboardFormatListener(hwnd) == 0 {
             log("clipboard: the history cannot listen to the clipboard");
         }
+        let live = magnifier::Grabber::spawn(hwnd as isize, WM_LIVE);
         let mut app = App::new(fonts, scale, screen);
         app.load_todo(&super::load_file("todos.txt"), &super::load_file("events.txt"));
         app.load_pins(&super::load_file("pins.txt"));
@@ -1292,7 +1325,7 @@ pub fn run() {
         app.load_more(super::load_setting);
         app.set_autostart(autostart_enabled());
         ST.with(|c| {
-            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, tx_ics, ics_due: None, hidden: false, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, tx_ics, ics_due: None, hidden: false, live, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
         });
         tray_add(hwnd);
         log(&format!("started v{}: dpi scale {}, screen {}x{}", env!("CARGO_PKG_VERSION"), scale, screen.2, screen.3));
