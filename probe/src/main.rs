@@ -182,40 +182,6 @@ fn differ(a: &[u8], b: &[u8]) -> (f32, f32) {
     (sum as f32 / (n * 3.0), big as f32 / n * 100.0)
 }
 
-/// Photographs `r` over and over for `ms`: how often its picture changes and how even that is.
-unsafe fn watch(log: &mut String, name: &str, r: Area, ms: u64, moving: bool) {
-    let start = Instant::now();
-    let mut last = grab(r);
-    let mut changed = Instant::now();
-    let mut gaps: Vec<f32> = Vec::new();
-    let (mut shots, mut slid) = (0, Instant::now());
-    while start.elapsed() < Duration::from_millis(ms) {
-        if moving && slid.elapsed() >= Duration::from_millis(16) {
-            slid = Instant::now();
-            OFFSET.fetch_add(3, Ordering::Relaxed);
-            repaint();
-        }
-        messages();
-        let cur = grab(r);
-        shots += 1;
-        if cur != last {
-            gaps.push(changed.elapsed().as_secs_f32() * 1000.0);
-            changed = Instant::now();
-            last = cur;
-        }
-    }
-    let total = start.elapsed().as_secs_f32();
-    let n = gaps.len();
-    let mut s = gaps.clone();
-    if !s.is_empty() {
-        s.remove(0);
-    }
-    s.sort_by(|a, b| a.total_cmp(b));
-    let pick = |q: f32| if s.is_empty() { 0.0 } else { s[((s.len() - 1) as f32 * q) as usize] };
-    say!(log, "{name}: {n} changes in {total:.1} s ({:.0}/s), {shots} photographs; gap ms: median {:.1}, 90% {:.1}, 99% {:.1}, max {:.1}",
-        n as f32 / total, pick(0.5), pick(0.9), pick(0.99), pick(1.0));
-}
-
 unsafe fn cpu_ms(process: HANDLE) -> f64 {
     let (mut c, mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
     GetProcessTimes(process, &mut c, &mut e, &mut k, &mut u);
@@ -246,8 +212,19 @@ unsafe fn click(island: HWND, x: i32, y: i32) {
     point(island, x, y);
     pump(60);
     PostMessageW(island, WM_LBUTTONDOWN, 1, 0);
-    pump(40);
+    pump(60);
     PostMessageW(island, WM_LBUTTONUP, 0, 0);
+    // the program reads where the cursor is while it handles this: it must not move away before
+    pump(150);
+}
+
+/// A line of ours between the lines of the program's log.
+fn mark(text: &str) {
+    use std::io::Write;
+    let file = std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\DynamicIslandRs\\log.txt")).unwrap();
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(file) {
+        let _ = writeln!(f, "== {text}");
+    }
 }
 
 unsafe fn hotkey(island: HWND) {
@@ -312,10 +289,9 @@ fn main() {
         let (mean, share) = differ(&first, &grab(pill));
         say!(log, "pill over a still background, 2.5 s apart: mean difference {mean:.2}, {share:.1}% of pixels changed");
         load(&mut log, "pill, still background", process, false);
+        mark("pill, moving background");
         load(&mut log, "pill, moving background", process, true);
-        // a spot inside the pill: it changes only when the island draws a new picture of what is under it
-        let inner = Area { x: sw / 2 - 40, y: 14, w: 80, h: 22 };
-        watch(&mut log, "pill glass, moving background", inner, 2500, true);
+        mark("pill, done");
 
         // the panel: tab places are computed the way the program computes them
         let mut fonts = Fonts::system().expect("fonts");
@@ -335,6 +311,7 @@ fn main() {
         let tab_y = 40;
 
         point(island, 40, sh - 100);
+        mark("opening");
         hotkey(island);
         pump(90);
         shot(&dir, "03-opening", view);
@@ -357,27 +334,25 @@ fn main() {
         let (mean, share) = differ(&first, &grab(panel));
         say!(log, "panel over a still background, 2.5 s apart: mean difference {mean:.2}, {share:.1}% of pixels changed");
         load(&mut log, "panel, still background", process, false);
+        mark("panel, moving background");
         load(&mut log, "panel, moving background", process, true);
-        watch(&mut log, "panel glass, moving background", Area { x: sw / 2 - 100, y: 420, w: 200, h: 60 }, 2500, true);
+        mark("panel, done");
 
+        mark("system tab, first time: placeholders until the first reading");
         click(island, tabs[3], tab_y);
         point(island, sw / 2, 300);
-        watch(&mut log, "system tab, placeholders (still background)", panel, 700, false);
         shot(&dir, "07-system-early", view);
-        pump(2000);
+        pump(2500);
         shot(&dir, "08-system", view);
-
-        click(island, tabs[0], tab_y);
-        pump(300);
-        click(island, tabs[3], tab_y);
-        pump(60);
-        shot(&dir, "09-system-again", view);
+        mark("system, done");
+        load(&mut log, "system tab, still background", process, false);
 
         click(island, tabs[8], tab_y);
         point(island, sw / 2, 300);
         pump(1200);
         shot(&dir, "10-look", view);
 
+        mark("closing");
         hotkey(island);
         pump(120);
         shot(&dir, "11-closing", view);

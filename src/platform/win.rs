@@ -178,7 +178,27 @@ fn cursor() -> (i32, i32) {
     (p.x, p.y)
 }
 
+thread_local! {
+    static STAT: std::cell::RefCell<(Vec<u32>, Option<Instant>)> = const { std::cell::RefCell::new((Vec::new(), None)) };
+}
+
+fn stat_present() {
+    STAT.with(|s| {
+        let mut s = s.borrow_mut();
+        let now = Instant::now();
+        let gap = s.1.map_or(0, |t| now.duration_since(t).as_millis() as u32);
+        s.1 = Some(now);
+        s.0.push(gap);
+        if s.0.iter().skip(1).sum::<u32>() >= 1000 || (gap > 500 && s.0.len() > 1) {
+            let line: Vec<String> = s.0.iter().map(|g| g.to_string()).collect();
+            log(&format!("stat presents, ms between: {}", line.join(" ")));
+            s.0.clear();
+        }
+    });
+}
+
 unsafe fn present(st: &mut State, f: &Frame) {
+    stat_present();
     if f.w == 0 || f.h == 0 || !st.dib.ensure(f.w as i32, f.h as i32) {
         return;
     }

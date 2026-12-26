@@ -345,7 +345,14 @@ unsafe fn run(shared: Arc<Shared>, island: HWND, msg: u32) {
     // how long the first pictures took, for the log
     let (mut timed, mut spent) = (0u32, Duration::ZERO);
     let wake = shared.wake as HANDLE;
+    let (mut n, mut m_changed, mut took, mut since) = (0u32, 0u32, Duration::ZERO, Instant::now());
     loop {
+        if since.elapsed() >= Duration::from_millis(1000) {
+            if n > 0 {
+                log(&format!("stat grabs: {n}, changed {m_changed}, {:.1} ms each", took.as_secs_f32() * 1000.0 / n as f32));
+            }
+            (n, m_changed, took, since) = (0, 0, Duration::ZERO, Instant::now());
+        }
         let job = *lock(&shared.job);
         // the pace is counted from here, so that the time of taking the picture is part of it
         let started = Instant::now();
@@ -369,7 +376,11 @@ unsafe fn run(shared: Arc<Shared>, island: HWND, msg: u32) {
         }
         if let (Some(area), Some(mag)) = (job.area, mag.as_mut()) {
             let asked = job.ask != done_ask;
-            match mag.grab(&api, area) {
+            let t_grab = Instant::now();
+            let got = mag.grab(&api, area);
+            took += t_grab.elapsed();
+            n += 1;
+            match got {
                 Some((width, height, bgra)) => {
                     if !works {
                         works = true;
@@ -385,6 +396,7 @@ unsafe fn run(shared: Arc<Shared>, island: HWND, msg: u32) {
                     }
                     let changed = last_area != Some(area) || last != bgra;
                     if changed {
+                        m_changed += 1;
                         changed_at = Instant::now();
                         last.clone_from(&bgra);
                         last_area = Some(area);
