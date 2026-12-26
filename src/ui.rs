@@ -466,6 +466,8 @@ pub struct App {
     live_glass: Option<(u64, Area, LiveGlass)>,
     /// the blurred picture, kept for the shapes of a spring
     live_soft: Option<liveglass::Blurred>,
+    /// what a frame of the open panel over live glass costs to draw (ms, smoothed)
+    frame_ms: f32,
     /// the shadow of the shape, kept while it holds still
     shade: Option<([u32; 7], Pixmap)>,
     /// how bright it is under the island (0..1): the tint follows it
@@ -746,6 +748,7 @@ impl App {
             live_id: 0,
             live_glass: None,
             live_soft: None,
+            frame_ms: 0.0,
             shade: None,
             live_luma: 0.5,
             strip_stale: false,
@@ -1423,10 +1426,11 @@ impl App {
         Some((x0, y0, w.min(sx + sw - x0), h.min(sy + sh - y0)))
     }
 
-    /// How often the picture may change (ms): the pill follows the screen at once, the open panel 30 times a second.
+    /// How often the picture may change (ms). The pill follows the screen at once. So does the open panel while drawing
+    /// it leaves half of the time free: 60 times a second on a quick computer, 30 at the least.
     pub fn live_pace(&self) -> u32 {
         if self.big || self.phase != Phase::Collapsed {
-            33
+            ((2.0 * self.frame_ms).ceil() as u32).clamp(16, 33)
         } else {
             16
         }
@@ -3115,6 +3119,7 @@ impl App {
             _ => None,
         };
         let t0 = std::time::Instant::now();
+        let fresh = cached.is_none();
         let mut out = match cached {
             Some(p) => p,
             None => {
@@ -3134,7 +3139,11 @@ impl App {
         compose::rim(&mut out, shape, self.rim_dir, s, self.look.look.glass);
         self.stats.rim_ms += t2.elapsed().as_secs_f32() * 1000.0;
         self.stats.frames += 1;
-        self.stats.max_ms = self.stats.max_ms.max(t0.elapsed().as_secs_f32() * 1000.0);
+        let spent = t0.elapsed().as_secs_f32() * 1000.0;
+        self.stats.max_ms = self.stats.max_ms.max(spent);
+        if fresh && fixed && self.live_on() {
+            self.frame_ms += (spent - self.frame_ms) * 0.2;
+        }
         let bgra = out.take();
         Frame { x: fx as i32, y: fy as i32, w: fw, h: fh, bgra }
     }

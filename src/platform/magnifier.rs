@@ -118,11 +118,12 @@ impl Grabber {
     pub fn watch(&self, area: Option<Area>, pace: u32) {
         {
             let mut job = lock(&self.shared.job);
-            if job.area == area && job.pace == pace {
+            // the thread reads the pace at its next round: it needs no waking for that
+            job.pace = pace;
+            if job.area == area {
                 return;
             }
             job.area = area;
-            job.pace = pace;
             // one picture of it is wanted even if nothing moved there: after the glass was off, or the island hidden
             job.ask = job.ask.wrapping_add(1);
         }
@@ -349,7 +350,7 @@ unsafe fn run(shared: Arc<Shared>, island: HWND, msg: u32) {
     loop {
         if since.elapsed() >= Duration::from_millis(1000) {
             if n > 0 {
-                log(&format!("stat grabs: {n}, changed {m_changed}, {:.1} ms each", took.as_secs_f32() * 1000.0 / n as f32));
+                log(&format!("stat grabs: {n}, changed {m_changed}, {:.1} ms each, pace {}", took.as_secs_f32() * 1000.0 / n as f32, lock(&shared.job).pace));
             }
             (n, m_changed, took, since) = (0, 0, Duration::ZERO, Instant::now());
         }
