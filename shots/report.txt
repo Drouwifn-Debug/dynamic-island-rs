@@ -1,0 +1,103 @@
+screen 1024x768, dpi 96
+island window: 414,-30 198x130
+pill over a still background, 2.5 s apart: mean difference 0.00, 0.0% of pixels changed
+cpu, pill, still background: 0% of one core
+cpu, pill, moving background: 4% of one core
+panel over a still background, 2.5 s apart: mean difference 0.00, 0.0% of pixels changed
+cpu, panel, still background: 4% of one core
+cpu, panel, moving background: 61% of one core
+cpu, system tab, still background: 23% of one core
+the program was still running at the end
+---- log.txt of the program ----
+[1798291102] started v0.1.16: dpi scale 1, screen 1024x768
+[1798291102] magnifier: live picture 160x72, monitors: 1
+[1798291102] animation: 20 frames in 523 ms = 38 fps | draw 0.5 ms (body 0.1, rim 0.4, shadow 0.0) worst 1 | present 0.1 ms | panel 0x 0.0 ms | scale 1.00
+[1798291103] stat presents, ms between: 0 35 14 16 15 15 16 16 16 32 16 44 15 31 16 31 29 47 16 31 15 551
+[1798291103] stat grabs: 16, changed 1, 28.0 ms each
+[1798291104] stat grabs: 9, changed 0, 13.1 ms each
+[1798291105] stat presents, ms between: 988 1004
+[1798291105] stat grabs: 8, changed 0, 28.3 ms each
+[1798291106] stat presents, ms between: 110 14 47 830
+[1798291106] stat grabs: 19, changed 1, 24.0 ms each
+[1798291107] stat grabs: 9, changed 0, 16.1 ms each
+[1798291108] stat presents, ms between: 1003 991
+[1798291108] stat grabs: 9, changed 0, 18.3 ms each
+[1798291109] stat grabs: 9, changed 0, 18.5 ms each
+[1798291110] stat presents, ms between: 1005 1006
+[1798291110] stat grabs: 9, changed 0, 13.9 ms each
+== pill, moving background
+[1798291111] stat grabs: 8, changed 0, 27.9 ms each
+[1798291112] stat presents, ms between: 987 412 62 79 47 31 77 15 46 16 47 78 63 46
+[1798291112] stat grabs: 17, changed 17, 40.5 ms each
+[1798291113] stat presents, ms between: 1 46 30 31 17 30 31 46 78 62 14 31 17 30 17 31 64 47 14 31 30 45 16 31 47 47 47 62 32
+[1798291113] stat grabs: 21, changed 21, 32.9 ms each
+[1798291114] stat presents, ms between: 47 47 47 47 47 31 47 47 62 14 31 16 32 16 32 60 50 74 47 47 77 46 1 47 47
+== pill, done
+[1798291114] stat grabs: 20, changed 16, 32.7 ms each
+== opening
+[1798291115] stat presents, ms between: 62 49 60 354 12 54 10 17 17 45 8 17 16 14 15 15 17 16 15 17 16 15 16 18 15 16 16 15 17 11 19 15 32 16
+[1798291115] stat grabs: 6, changed 1, 20.0 ms each
+[1798291115] animation: 49 frames in 963 ms = 51 fps | draw 8.4 ms (body 5.8, rim 2.6, shadow 1.5) worst 17 | present 0.6 ms | panel 2x 1.8 ms | scale 1.00
+[1798291116] stat presents, ms between: 16 16 15 17 16 16 16 16 16 13 20 13 18 16 29 16 17 17 46 460 231
+[1798291117] stat grabs: 9, changed 0, 18.1 ms each
+[1798291118] stat grabs: 8, changed 0, 27.6 ms each
+[1798291118] animation: 51 frames in 989 ms = 52 fps | draw 5.5 ms (body 3.6, rim 1.9, shadow 0.6) worst 12 | present 0.4 ms | panel 51x 1.2 ms | scale 1.00
+[1798291118] stat presents, ms between: 562 89 11 16 16 32 16 16 16 16 16 16 33 16 16 14 14 20 16 32 16 16 12 20 14 16 33 16 16 16 16 16 16 33 16 16 16 16 16 16 33 16 16 16 16 16 16 33 15 16 16 16 179
+[1798291119] stat grabs: 14, changed 1, 20.3 ms each
+[1798291119] magnifier: 26.0 ms a picture
+[1798291119] stat presents, ms between: 364 621
+[1798291120] stat grabs: 16, changed 0, 18.5 ms each
+[1798291121] stat grabs: 9, changed 0, 18.3 ms each
+[1798291121] stat presents, ms between: 988 1007
+[1798291122] stat grabs: 9, changed 0, 20.5 ms each
+[1798291123] stat grabs: 9, changed 0, 22.1 ms each
+[1798291123] stat presents, ms between: 989 1008
+[1798291124] stat grabs: 9, changed 0, 18.6 ms each
+== panel, moving background
+[1798291125] stat presents, ms between: 991 692
+[1798291125] stat grabs: 14, changed 9, 28.3 ms each
+[1798291125] animation: 22 frames in 573 ms = 38 fps | draw 9.3 ms (body 7.2, rim 2.1, shadow 0.8) worst 17 | present 0.4 ms | panel 7x 2.2 ms | scale 1.00
+[1798291126] stat presents, ms between: 47 59 21 28 19 21 31 23 19 21 25 29 4 31 21 25 29 19 22 25 22 31 16 35 48 54 42 47 54 42 47 70 13 43
+[1798291126] stat grabs: 21, changed 21, 34.3 ms each
+[1798291127] stat presents, ms between: 54 41 48 55 53 35 54 42 47 55 73 53 54 26 29 19 21 25 29 24 16 25 28 19 29 18 28 20 21 15
+[1798291127] stat grabs: 20, changed 20, 35.3 ms each
+== panel, done
+== system tab, first time: placeholders until the first reading
+[1798291128] stat presents, ms between: 26 28 35 29 19 22 24 28 25 16 26 28 20 28 19 28 19 22 31 23 19 21 10 37 23 3 31 22 31 16 25 22 27 21 28 21 28 16 35 16 32 16 33
+[1798291128] stat grabs: 19, changed 9, 34.9 ms each
+[1798291128] sys: cpu 'INTEL(R) XEON(R) PLATINUM 8573C' (4 threads), gpu 'Microsoft Hyper-V Video' (0.0 GB), counters: gpu yes, temperature yes, nvidia-smi no
+[1798291129] stat presents, ms between: 16 32 16 31 48 36 16 35 14 17 43 16 16 16 16 16 16 33 16 16 16 16 17 16 33 16 16 16 16 16 16 33 16 16 16 16 16 16 33 15 17 16 16 16 16 32 16 16 16 16 16
+[1798291129] stat grabs: 8, changed 0, 34.0 ms each
+[1798291130] stat presents, ms between: 16 33 15 16 16 16 16 16 33 49 83 32 49 66 49 66 49 65 49 65 49 50 65 50 11
+[1798291130] stat grabs: 9, changed 0, 20.6 ms each
+== system, done
+[1798291131] animation: 156 frames in 4600 ms = 34 fps | draw 8.4 ms (body 6.4, rim 2.0, shadow 0.7) worst 17 | present 0.4 ms | panel 154x 2.3 ms | scale 1.00
+[1798291131] stat presents, ms between: 21 48 66 49 65 49 66 49 67 48 49 65 48 66 49 66 49 50 12 36 49
+[1798291131] stat grabs: 9, changed 0, 24.1 ms each
+[1798291132] animation: 19 frames in 998 ms = 19 fps | draw 6.7 ms (body 4.9, rim 1.9, shadow 0.6) worst 7 | present 0.5 ms | panel 18x 2.3 ms | scale 1.00
+[1798291132] stat presents, ms between: 66 49 65 49 66 49 50 65 67 48 49 66 49 49 66 49 12 36 50 63 66
+[1798291133] stat grabs: 9, changed 0, 22.5 ms each
+[1798291133] stat presents, ms between: 48 49 66 49 66 49 49 68 47 65 49 66 49 66 16 48 66 48 66 49
+[1798291134] stat grabs: 9, changed 0, 17.1 ms each
+[1798291134] stat presents, ms between: 66 49 49 66 50 15 16 35 15 17 18 14 18 16 33 16 16 16 16 16 16 33 16 16 15 16 18 16 32 16 16 14 18 14 16 32 15 16 16 32 16 33 16 16 16 15 16
+[1798291135] animation: 79 frames in 2555 ms = 31 fps | draw 7.4 ms (body 5.5, rim 1.9, shadow 0.6) worst 10 | present 0.5 ms | panel 118x 1.8 ms | scale 1.00
+[1798291135] stat grabs: 8, changed 0, 31.3 ms each
+== closing
+[1798291135] stat presents, ms between: 16 33 16 14 16 14 19 16 460 153 14 16 15 15 15 15 36 12 15 15 16 16 16 16 16 16
+[1798291136[] 1798291136animation: 33 frames in 565 ms = 58 fps | draw 2.5 ms (body 1.9, rim 0.6, shadow 1.0) worst 7 | present 0.7 ms | panel 0x 0.0 ms | scale 1.00] 
+stat grabs: 4, changed 0, 23.1 ms each
+[1798291137] stat grabs: 19, changed 1, 21.2 ms each
+[1798291137] stat presents, ms between: 15 16 16 16 17 15 16 16 16 16 16 16 16 16 16 17 65 233 1019
+[1798291138] stat grabs: 9, changed 0, 16.4 ms each
+[1798291139] stat presents, ms between: 887 35 14 16 16 16 17 28 7 15 16 17 17 16 15 16 17 15 16 16 16 16 16 16 16 15 18 13 18 16 17 16 16 15 15 16 17 16 16 16 16 16 13 21 13 13 19 13 16 16 17 17 14 16 16 16 16 16 16 21 15 15 15
+[1798291140] animation: 100 frames in 1678 ms = 60 fps | draw 5.7 ms (body 3.9, rim 1.8, shadow 1.3) worst 17 | present 0.6 ms | panel 2x 2.2 ms | scale 1.00
+[1798291140] stat grabs: 2, changed 1, 31.1 ms each
+[1798291140] stat presents, ms between: 15 16 15 16 16 15 16 16 17 16 16 15 16 16 15 16 16 16 16 16 16 16 16 16 16 16 16 16 17 16 17 15 16 17 16 16 17 65 113 19 15 15 17 17 17 28 7 14 17 16 16 17 16 16
+[1798291141] stat presents, ms between: 16 16 17 32 15 17 16 15 16 17 13 18 17 17 16 16 16 15 16 17 32 17 15 16 16 16 14 13 20 13 17 16 16 16 16 16 16 16 32 20 15 15 14 16 15 16 15 16 16 16 16 17 16 16 16 16 16 16 16 16 16
+[1798291141] animation: 96 frames in 1664 ms = 58 fps | draw 5.7 ms (body 4.0, rim 1.7, shadow 1.4) worst 18 | present 0.6 ms | panel 2x 2.1 ms | scale 1.00
+[1798291141] stat grabs: 4, changed 2, 29.7 ms each
+[1798291142] stat presents, ms between: 16 16 16 16 15 17 16 16 15 16 17 15 17 15 16 17 16 16 17 79 97 16 19 12 17 17 16 17 29 7 13 18 16 15 17 16 15 17 15 15 17 16 16 17 16 15 14 18 12 18 16 18 16 16 15
+[1798291143] stat presents, ms between: 15 16 18 16 15 16 16 16 12 20 14 13 19 13 16 16 17 16 16 16 16 15 16 16 20 15 14 31 16 15 16 16 16 16 16 17 16 16 16 15 16 16 16 32 16 16 16 16 16 16 17 16 16 16 17 15 17 15 16 17 16 16
+[1798291143[] 1798291143animation: 98 frames in 1661 ms = 59 fps | draw 5.8 ms (body 4.0, rim 1.7, shadow 1.4) worst 18 | present 0.6 ms | panel 2x 2.2 ms | scale 1.00] 
+stat grabs: 4, changed 2, 33.1 ms each
+
