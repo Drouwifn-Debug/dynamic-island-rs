@@ -7,6 +7,7 @@ use dynamic_island::calendar::{days_from_civil, parts, stamp, Mins, Now};
 use dynamic_island::ics;
 use dynamic_island::moreview::HOTKEYS;
 use dynamic_island::field::{Key, Mods};
+use dynamic_island::liveglass::{self, LivePic};
 use dynamic_island::lyrics::LyrRequest;
 use dynamic_island::media::Cmd;
 use dynamic_island::pill::{Battery, Clock};
@@ -140,6 +141,12 @@ struct State {
     hidden: bool,
     /// the live picture of what lies under the island (None: Windows does not give one)
     live: Option<magnifier::Grabber>,
+    /// what has been done so far about pictures with the island in them
+    cure: u8,
+    /// where the frame on the screen is: x, y, width, height (its pixels are in `dib`)
+    frame_at: (i32, i32, u32, u32),
+    /// what moves now needs no more than ~70 frames a second
+    slow: bool,
     dib: Dib,
     last: Instant,
     timer_ms: u32,
@@ -185,18 +192,28 @@ unsafe fn present(st: &mut State, f: &Frame) {
     let src = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
     UpdateLayeredWindow(st.hwnd, null_mut(), &pt, &size, st.dib.dc, &src, 0, &blend, ULW_ALPHA);
+    st.frame_at = (f.x, f.y, f.w, f.h);
     if !st.shown {
         st.shown = true;
         ShowWindow(st.hwnd, SW_SHOWNOACTIVATE);
     }
 }
 
-/// Grabs a piece of the screen (BGRA). The island itself is excluded from the grab while it is taken.
-unsafe fn capture(hwnd: HWND, x: i32, y: i32, wd: i32, ht: i32) -> Option<Vec<u8>> {
+/// WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+; older versions just fail): no picture of the screen has the window in it.
+const HIDDEN_FROM_CAPTURE: u32 = 0x11;
+
+/// Grabs a piece of the screen (BGRA). The island itself is excluded from the grab while it is taken (`hidden` = it is
+/// excluded for good already).
+unsafe fn capture(hwnd: HWND, x: i32, y: i32, wd: i32, ht: i32, hidden: bool) -> Option<Vec<u8>> {
     if wd <= 0 || ht <= 0 {
         return None;
     }
-    SetWindowDisplayAffinity(hwnd, 0x11); // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+; older versions just fail)
+    if !hidden {
+        SetWindowDisplayAffinity(hwnd, HIDDEN_FROM_CAPTURE);
+        // it counts from the next picture of the screen on
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    }
     let screen = GetDC(null_mut());
     let mem = CreateCompatibleDC(screen);
     let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -224,8 +241,47 @@ unsafe fn capture(hwnd: HWND, x: i32, y: i32, wd: i32, ht: i32) -> Option<Vec<u8
     }
     DeleteDC(mem);
     ReleaseDC(null_mut(), screen);
-    SetWindowDisplayAffinity(hwnd, 0); // WDA_NONE
+    if !hidden {
+        SetWindowDisplayAffinity(hwnd, 0); // WDA_NONE
+    }
     out
+}
+
+/// Whether a live picture of the screen is free of the island. Windows may fail to leave it out: the glass would show
+/// itself over and over (a dark smear with the labels glowing behind themselves). Then something is done about it.
+unsafe fn clean(st: &mut State, pic: &LivePic) -> bool {
+    let (x, y, w, h) = st.frame_at;
+    if st.dib.bits.is_null() || w == 0 {
+        return true;
+    }
+    let stride = st.dib.w as usize * 4;
+    let shown = std::slice::from_raw_parts(st.dib.bits, stride * st.dib.h as usize);
+    if !liveglass::shows_itself(pic, shown, stride, x, y, w as usize, h as usize) {
+        return true;
+    }
+    st.cure += 1;
+    match st.cure {
+        1 => log("magnifier: the island is in its own picture, a new magnifier"),
+        2 => {
+            log("magnifier: still in the picture: the island is hidden from screen capture (screenshots will not show it)");
+            SetWindowDisplayAffinity(st.hwnd, HIDDEN_FROM_CAPTURE);
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        }
+        3 | 4 => {}
+        _ => {
+            log("magnifier: still in the picture, the glass keeps a still picture");
+            if let Some(g) = st.live.take() {
+                g.watch(None, 0);
+            }
+            st.app.drop_live();
+            return false;
+        }
+    }
+    // (a new one also sends a new picture, changed or not)
+    if let Some(g) = &st.live {
+        g.renew();
+    }
+    false
 }
 
 /// The hotkey of the settings ("Ctrl+Alt+I"); the tab says so when another program has it.
@@ -405,23 +461,29 @@ unsafe fn after(st: &mut State) {
     if let Some(now) = st.app.take_beep() {
         MessageBeep(if now { MB_ICONEXCLAMATION } else { MB_ICONASTERISK });
     }
-    // the screen under the island: where to watch it (nowhere while the island is hidden)
+    // the screen under the island: where to watch it (nowhere while the island is hidden, and not while the panel springs
+    // open or shut: it does so over the picture it has)
     if let Some(g) = &st.live {
-        let area = if st.hidden { None } else { st.app.live_area() };
+        let area = if st.hidden || st.app.springing() { None } else { st.app.live_area() };
         g.watch(area, st.app.live_pace());
     }
     if let Some(req) = st.app.take_backdrop_request() {
         // keep the island above everything else, then look at what is behind it
         SetWindowPos(st.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         // the live picture of where the panel opens opens it at once
-        if let (Some(g), Some(area)) = (&st.live, st.app.live_area()) {
-            if let Some(pic) = g.grab_now(area, st.app.live_pace(), Duration::from_millis(120)) {
+        let pace = st.app.live_pace();
+        let grabbed = match (&st.live, st.app.live_area()) {
+            (Some(g), Some(area)) => g.grab_now(area, pace, Duration::from_millis(120)),
+            _ => None,
+        };
+        if let Some(pic) = grabbed {
+            if clean(st, &pic) {
                 st.app.provide_live(pic);
             }
         }
         // without it, one still picture as before
         if st.app.phase() == Phase::Wait {
-            match capture(st.hwnd, req.x, req.y, req.w, req.h) {
+            match capture(st.hwnd, req.x, req.y, req.w, req.h, st.cure >= 2) {
                 Some(raw) => st.app.provide_backdrop(&raw, req.w as usize, req.h as usize),
                 None => {
                     log("screen grab failed: the panel opens without glass");
@@ -469,8 +531,11 @@ fn end_anim(st: &mut State) {
 }
 
 unsafe fn schedule(st: &mut State) {
-    let want = st.app.next_tick_ms();
-    let paced = matches!(want, Some(ms) if ms <= 16) && st.pacer.is_some();
+    // while the island is hidden (a game or a film on the whole screen) it moves on only slowly
+    let want = st.app.next_tick_ms().map(|ms| if st.hidden { ms.max(100) } else { ms });
+    // what moves is drawn in step with the screen: the timer of Windows is too coarse for it (33 ms become 31 or 47)
+    let paced = matches!(want, Some(ms) if ms <= 40) && st.pacer.is_some();
+    st.slow = matches!(want, Some(ms) if ms >= 30);
     if paced {
         if st.timer_ms != PACED {
             if st.timer_ms > PACED {
@@ -895,17 +960,20 @@ unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) 
             Some(0)
         }
         WM_FRAME => {
-            if st.timer_ms == PACED {
+            // a screen of 144 Hz need not draw the equalizer 144 times a second
+            if st.timer_ms == PACED && !(st.slow && st.last.elapsed() < Duration::from_millis(13)) {
                 frame(st);
             }
             Some(0)
         }
         WM_LIVE => {
             if let Some(pic) = st.live.as_ref().and_then(|g| g.take()) {
-                st.app.provide_live(pic);
-                // while frames are paced by the screen the next one shows it
-                if st.timer_ms != PACED {
-                    frame(st);
+                if clean(st, &pic) {
+                    st.app.provide_live(pic);
+                    // while frames are paced by the screen the next one shows it
+                    if st.timer_ms != PACED {
+                        frame(st);
+                    }
                 }
             }
             Some(0)
@@ -1325,7 +1393,7 @@ pub fn run() {
         app.load_more(super::load_setting);
         app.set_autostart(autostart_enabled());
         ST.with(|c| {
-            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, tx_ics, ics_due: None, hidden: false, live, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, tx_ics, ics_due: None, hidden: false, live, cure: 0, frame_at: (0, 0, 0, 0), slow: false, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
         });
         tray_add(hwnd);
         log(&format!("started v{}: dpi scale {}, screen {}x{}", env!("CARGO_PKG_VERSION"), scale, screen.2, screen.3));

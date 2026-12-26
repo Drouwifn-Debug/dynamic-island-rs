@@ -2,7 +2,7 @@
 //! them is made again for the shape the island has now — the pill, the open panel, or anything in between while it springs.
 
 use crate::backdrop;
-use crate::lens::{render_lens, LensParams};
+use crate::lens::{render_lens, LensParams, Snapshot};
 use tiny_skia::*;
 
 /// A picture of a part of the screen, BGRA as Windows gives it, its top left corner at (`x`, `y`) of the screen.
@@ -63,6 +63,44 @@ impl LivePic {
     }
 }
 
+/// Is the island itself in this picture of the screen? (Windows did not leave it out, and the glass would show its own
+/// glass again and again.) `shown` = the frame on the screen now: premultiplied BGRA, `w` x `h` pixels in rows of
+/// `stride` bytes, its corner at (`x`, `y`) of the screen. Where the island is opaque, a picture without it hardly ever
+/// repeats its sharp edges (the rim, the letters) exactly where they are.
+pub fn shows_itself(pic: &LivePic, shown: &[u8], stride: usize, x: i32, y: i32, w: usize, h: usize) -> bool {
+    const SHARP: u8 = 40;
+    const SAME: u8 = 3;
+    if w < 3 || h < 3 || stride < w * 4 || shown.len() < (h - 1) * stride + w * 4 || pic.bgra.len() < pic.w * pic.h * 4 {
+        return false;
+    }
+    // the picture at a point of the frame
+    let seen = |col: usize, row: usize| {
+        let (px, py) = (x as i64 + col as i64 - pic.x as i64, y as i64 + row as i64 - pic.y as i64);
+        (px >= 0 && py >= 0 && (px as usize) < pic.w && (py as usize) < pic.h).then(|| &pic.bgra[(py as usize * pic.w + px as usize) * 4..][..3])
+    };
+    let at = |col: usize, row: usize| &shown[row * stride + col * 4..][..4];
+    let apart = |a: &[u8], b: &[u8]| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+    let (mut edges, mut same) = (0u32, 0u32);
+    for row in (0..h - 2).step_by(2) {
+        for col in (0..w - 2).step_by(2) {
+            let a = at(col, row);
+            if a[3] != 255 {
+                continue;
+            }
+            for (c, r) in [(col + 2, row), (col, row + 2)] {
+                let b = at(c, r);
+                if b[3] != 255 || apart(a, b) < SHARP {
+                    continue;
+                }
+                let (Some(pa), Some(pb)) = (seen(col, row), seen(c, r)) else { continue };
+                edges += 1;
+                same += (apart(pa, a) <= SAME && apart(pb, b) <= SAME) as u32;
+            }
+        }
+    }
+    edges >= 16 && same * 4 >= edges * 3
+}
+
 /// Width of the curved edge of the glass of a shape `h` pixels high.
 fn bevel(h: f32, s: f32) -> f32 {
     (h * 0.42).min(34.0 * s).max(2.0)
@@ -116,10 +154,23 @@ fn enlarge(small: &[u8], sw: usize, sh: usize, d: usize, ox: i32, oy: i32, out: 
     }
 }
 
+/// The blurred picture that glass is made from. It is kept while the same picture is asked for in the same way: the
+/// shapes of a spring then cost only the bending.
+pub struct Blurred {
+    key: (u32, [usize; 4], bool, usize),
+    snap: Snapshot,
+    soft: Option<Snapshot>,
+}
+
 /// The glass of the shape `a` over the picture: `s` = pixels per DIP, `refract` = the slider "Преломление" (percent, 0 =
 /// plain frosted glass). A low shape (the pill) is clearer and drawn at full size, a tall one (the panel) is more frosted
 /// and made at half the size.
 pub fn make(pic: &LivePic, a: &Area, s: f32, refract: u8) -> Option<LiveGlass> {
+    make_kept(pic, 0, &mut None, a, s, refract)
+}
+
+/// As [`make`]; `id` names the picture (a new picture has a new one), `kept` holds what can be used again.
+pub fn make_kept(pic: &LivePic, id: u32, kept: &mut Option<Blurred>, a: &Area, s: f32, refract: u8) -> Option<LiveGlass> {
     if a.w < 4.0 || a.h < 4.0 {
         return None;
     }
@@ -131,8 +182,11 @@ pub fn make(pic: &LivePic, a: &Area, s: f32, refract: u8) -> Option<LiveGlass> {
         (true, false) => (4.0 * s).round().max(2.0),
     } as usize;
     let m = reach(a.h, s);
-    let (x0, y0, x1, y1) = pic.clip(a.x - m, a.y - m, a.x + a.w + m, a.y + a.h + m)?;
-    // the corner of the crop on the screen
+    let near = pic.clip(a.x - m, a.y - m, a.x + a.w + m, a.y + a.h + m)?;
+    // a tall shape is made from the whole picture, so that it serves every size of a spring; a low one from around itself
+    // (at full size the whole picture of a panel would be slow)
+    let (x0, y0, x1, y1) = if tall { (0, 0, pic.w, pic.h) } else { near };
+    // the corner of that part on the screen
     let (ox, oy) = (pic.x + x0 as i32, pic.y + y0 as i32);
     // a light blur, so the lens does not show single pixels, and a little more colour, like the glass of the phone
     // (plain frosted glass is blurred and coloured more)
@@ -142,16 +196,21 @@ pub fn make(pic: &LivePic, a: &Area, s: f32, refract: u8) -> Option<LiveGlass> {
         (false, true) => (1, 1.55),
         (false, false) => (5, 1.55),
     };
-    let snap = backdrop::live(&pic.bgra, pic.w, x0, y0, x1 - x0, y1 - y0, down, passes, sat)?;
-    let snap = if !lens && tall { backdrop::soften_fast(&snap, 3, 4) } else { snap };
-    // the frosted middle (the edge of the lens stays clear)
-    let soft = lens.then(|| backdrop::soften_fast(&snap, if tall { 6 } else { (3.0 * s / down as f32).round().max(1.0) as usize }, 3));
+    let key = (id, [x0, y0, x1, y1], lens, down);
+    if kept.as_ref().map(|k| k.key) != Some(key) {
+        let snap = backdrop::live(&pic.bgra, pic.w, x0, y0, x1 - x0, y1 - y0, down, passes, sat)?;
+        let snap = if !lens && tall { backdrop::soften_fast(&snap, 3, 4) } else { snap };
+        // the frosted middle (the edge of the lens stays clear)
+        let soft = lens.then(|| backdrop::soften_fast(&snap, if tall { 6 } else { (3.0 * s / down as f32).round().max(1.0) as usize }, 3));
+        *kept = Some(Blurred { key, snap, soft });
+    }
+    let Blurred { snap, soft, .. } = kept.as_ref()?;
     let d = down as f32;
     let p = LensParams { strength: (refract as f32 / 100.0).min(1.2), bevel_px: bevel(a.h, s) / d, ..LensParams::default() };
     // a little larger than the shape: the composer smooths the edge of the island itself
     let grow = 1.5;
     let (lx, ly) = ((a.x - grow - ox as f32) / d, (a.y - grow - oy as f32) / d);
-    let data = render_lens(&snap, soft.as_ref(), &p, lx, ly, (a.w + 2.0 * grow) / d, (a.h + 2.0 * grow) / d, (a.r + grow) / d);
+    let data = render_lens(snap, soft.as_ref(), &p, lx, ly, (a.w + 2.0 * grow) / d, (a.h + 2.0 * grow) / d, (a.r + grow) / d);
 
     let (gx, gy) = ((a.x - 2.0).floor() as i32, (a.y - 2.0).floor() as i32);
     let gw = ((a.x + a.w + 2.0).ceil() as i32 - gx).max(1) as u32;
@@ -187,6 +246,52 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_picture_with_the_island_in_it_is_told_apart() {
+        let (w, h) = (80usize, 40usize);
+        // the frame: an opaque island with bright stripes, a see-through margin around it
+        let mut shown = vec![0u8; w * h * 4];
+        for y in 4..h - 4 {
+            for x in 6..w - 6 {
+                let v = if (x / 4) % 2 == 0 { 230 } else { 40 };
+                shown[(y * w + x) * 4..][..4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        // the screen: a flat colour, and the island drawn over it (not left out) or not at all
+        let pic = |with: bool, shift: usize| {
+            let mut bgra = [90u8, 90, 90, 255].repeat(100 * 60);
+            if with {
+                for y in 4..h - 4 {
+                    for x in 6..w - 6 {
+                        let o = ((y + 10) * 100 + x + 10 + shift) * 4;
+                        bgra[o..o + 4].copy_from_slice(&shown[(y * w + x) * 4..][..4]);
+                    }
+                }
+            }
+            LivePic { x: 500, y: 0, w: 100, h: 60, bgra }
+        };
+        let see = |p: &LivePic| shows_itself(p, &shown, w * 4, 510, 10, w, h);
+        assert!(see(&pic(true, 0)));
+        assert!(!see(&pic(false, 0)));
+        assert!(!see(&pic(true, 3)), "something alike but elsewhere");
+        assert!(!shows_itself(&pic(true, 0), &shown[..100], w * 4, 510, 10, w, h));
+    }
+
+    #[test]
+    fn a_kept_blur_gives_the_same_glass() {
+        let pic = screen(0, 0, 500, 400);
+        let mut kept = None;
+        for h in [80.0f32, 200.0, 300.0, 34.0] {
+            let a = Area { x: 60.0, y: 20.0, w: 300.0, h, r: 16.0 };
+            let fresh = make(&pic, &a, 1.0, 85).unwrap();
+            for _ in 0..2 {
+                let again = make_kept(&pic, 7, &mut kept, &a, 1.0, 85).unwrap();
+                assert_eq!((again.left, again.top), (fresh.left, fresh.top));
+                assert_eq!(again.pix.data(), fresh.pix.data(), "height {h}");
+            }
+        }
+    }
 
     /// A screen with a red field on the left and a blue one on the right of x = 200.
     fn screen(x: i32, y: i32, w: usize, h: usize) -> LivePic {

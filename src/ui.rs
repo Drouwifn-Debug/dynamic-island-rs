@@ -464,6 +464,12 @@ pub struct App {
     live: Option<LivePic>,
     live_id: u32,
     live_glass: Option<(u64, Area, LiveGlass)>,
+    /// the blurred picture, kept for the shapes of a spring
+    live_soft: Option<liveglass::Blurred>,
+    /// what a frame of the open panel over live glass costs to draw (ms, smoothed)
+    frame_ms: f32,
+    /// the shadow of the shape, kept while it holds still
+    shade: Option<([u32; 7], Pixmap)>,
     /// how bright it is under the island (0..1): the tint follows it
     live_luma: f32,
     /// the strip with the tabs is made from a newer picture at most every 0.1 s
@@ -741,6 +747,9 @@ impl App {
             live: None,
             live_id: 0,
             live_glass: None,
+            live_soft: None,
+            frame_ms: 0.0,
+            shade: None,
             live_luma: 0.5,
             strip_stale: false,
             strip_at: -1.0,
@@ -1417,12 +1426,30 @@ impl App {
         Some((x0, y0, w.min(sx + sw - x0), h.min(sy + sh - y0)))
     }
 
-    /// How often the picture may change (ms): the pill follows the screen at once, the open panel 30 times a second.
+    /// How often the picture may change (ms). The pill follows the screen at once. So does the open panel while drawing
+    /// it leaves half of the time free: 60 times a second on a quick computer, 30 at the least.
     pub fn live_pace(&self) -> u32 {
         if self.big || self.phase != Phase::Collapsed {
-            33
+            ((2.0 * self.frame_ms).ceil() as u32).clamp(16, 33)
         } else {
             16
+        }
+    }
+
+    /// The panel is opening or closing. It does so over the picture it has: new ones would only cost time.
+    pub fn springing(&self) -> bool {
+        matches!(self.phase, Phase::Opening | Phase::Closing) || (self.phase == Phase::Collapsed && self.big)
+    }
+
+    /// The live glass is given up: the platform has no pictures without the island in them.
+    pub fn drop_live(&mut self) {
+        if self.live.take().is_some() {
+            self.live_glass = None;
+            self.live_soft = None;
+            self.collapse();
+            self.retint(0.2, false);
+            self.rewash();
+            self.dirty = true;
         }
     }
 
@@ -1490,7 +1517,7 @@ impl App {
         if self.live_glass.is_some() && !pic.covers(&a) {
             return;
         }
-        if let Some(g) = liveglass::make(pic, &a, self.scale, self.look.look.refract) {
+        if let Some(g) = liveglass::make_kept(pic, self.live_id, &mut self.live_soft, &a, self.scale, self.look.look.refract) {
             self.live_glass = Some((key, a, g));
         }
     }
@@ -1733,6 +1760,7 @@ impl App {
                     } else {
                         self.live = None;
                         self.live_glass = None;
+                        self.live_soft = None;
                         self.bd.go(0.0, 0.16, Ease::Linear);
                     }
                     self.retint(0.26, false);
@@ -3091,6 +3119,7 @@ impl App {
             _ => None,
         };
         let t0 = std::time::Instant::now();
+        let fresh = cached.is_none();
         let mut out = match cached {
             Some(p) => p,
             None => {
@@ -3110,7 +3139,11 @@ impl App {
         compose::rim(&mut out, shape, self.rim_dir, s, self.look.look.glass);
         self.stats.rim_ms += t2.elapsed().as_secs_f32() * 1000.0;
         self.stats.frames += 1;
-        self.stats.max_ms = self.stats.max_ms.max(t0.elapsed().as_secs_f32() * 1000.0);
+        let spent = t0.elapsed().as_secs_f32() * 1000.0;
+        self.stats.max_ms = self.stats.max_ms.max(spent);
+        if fresh && fixed && self.live_on() {
+            self.frame_ms += (spent - self.frame_ms) * 0.2;
+        }
         let bgra = out.take();
         Frame { x: fx as i32, y: fy as i32, w: fw, h: fh, bgra }
     }
@@ -3330,12 +3363,26 @@ impl App {
         }
     }
 
+    /// A new frame with the shadow of the shape in it. A shape that holds still keeps it: a live glass redraws the frame
+    /// with every picture of the screen.
+    fn shadowed(&mut self, fw: u32, fh: u32, shape: Shape) -> Pixmap {
+        let key = [fw, fh, shape.x.to_bits(), shape.y.to_bits(), shape.w.to_bits(), shape.h.to_bits(), shape.r.to_bits()];
+        if let Some((k, p)) = &self.shade {
+            if *k == key {
+                return p.clone();
+            }
+        }
+        let mut out = pm(fw, fh);
+        compose::shadow(&mut out, shape, self.scale);
+        self.shade = self.springs_settled().then(|| (key, out.clone()));
+        out
+    }
+
     /// The shadow, then the island layer by layer. `origin` = the corner of the frame on the screen.
     fn build(&mut self, fw: u32, fh: u32, shape: Shape, origin: (f32, f32)) -> Pixmap {
         let s = self.scale;
-        let mut out = pm(fw, fh);
         let t_sh = std::time::Instant::now();
-        compose::shadow(&mut out, shape, s);
+        let mut out = self.shadowed(fw, fh, shape);
         self.stats.shadow_ms += t_sh.elapsed().as_secs_f32() * 1000.0;
         // the live glass of the shape of now (the strip with the tabs looks at it too)
         let live = self.live_on();
@@ -3553,7 +3600,7 @@ impl App {
                 // the glass of the frame, when the island is the panel
                 Some((_, a, g)) if (a.x - panel.x).abs() < 1.0 && (a.w - panel.w).abs() < 2.0 && (a.h - panel.h).abs() < 2.0 => Some(g),
                 _ => {
-                    made = self.live.as_ref().and_then(|p| liveglass::make(p, &panel, s, self.look.look.refract));
+                    made = self.live.as_ref().and_then(|p| liveglass::make_kept(p, self.live_id, &mut self.live_soft, &panel, s, self.look.look.refract));
                     made.as_ref()
                 }
             }

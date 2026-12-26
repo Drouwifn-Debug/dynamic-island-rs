@@ -301,13 +301,14 @@ impl SysView {
         self.skel_on || self.cards.iter().any(|c| c.scroll.active() || c.sk.active() || c.real.active() || c.sk.v > 0.003)
     }
 
-    /// Changes whenever the picture would look different (the glide is counted in quarters of a pixel, the shimmer in 36 steps
-    /// per turn), so the panel is drawn again only about 20 times a second while it lives.
+    /// Changes whenever the picture would look different (the glide is counted in quarters of a pixel, the shimmer in 90 steps
+    /// per turn), so the panel is drawn again at most about 60 times a second while it lives.
     pub fn key(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.rev.hash(&mut h);
         if self.cards.iter().any(|c| c.sk.v > 0.003) {
-            let phase = ((self.clock / 1.5).fract() * 36.0) as u32;
+            // a step per frame of a 60 Hz screen (a turn takes 1.5 s)
+            let phase = ((self.clock / 1.5).fract() * 90.0) as u32;
             phase.hash(&mut h);
         }
         for c in &self.cards {
