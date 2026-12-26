@@ -1,6 +1,9 @@
 //! A live picture of what lies under the island. The Windows Magnification API renders a part of the screen without the
-//! island (it is on the filter list) into a hidden window of its own; screenshots keep showing the island, which
-//! `SetWindowDisplayAffinity` would not allow (and a layered window does not support it everywhere).
+//! island (it is on the filter list) into a hidden window of its own; screenshots keep showing the island.
+//!
+//! The filter counts only for a window that has been on the screen when the magnifier is made: one made while the island
+//! had never been shown keeps the island in its pictures for good, and setting the filter again does not help. So the
+//! magnifier is made once the island is visible, and made anew if the island still finds itself in the pictures.
 //!
 //! All of it runs on a thread of its own. The thread watches the part of the screen the interface asks for: often while
 //! the picture there changes, now and then while it is still, and not at all when nothing is asked for.
@@ -11,7 +14,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::*;
@@ -54,6 +57,8 @@ struct Job {
     pace: u32,
     /// goes up when a picture is wanted at once, changed or not
     ask: u32,
+    /// goes up when the magnifier has to be made anew
+    anew: u32,
 }
 
 #[derive(Default)]
@@ -98,13 +103,8 @@ impl Grabber {
             return None;
         }
         let shared = Arc::new(Shared { job: Mutex::new(Job::default()), slot: Mutex::new(Slot::default()), answered: Condvar::new(), dead: AtomicBool::new(false), wake: wake as isize });
-        let (ready, started) = mpsc::channel();
         let theirs = shared.clone();
-        std::thread::Builder::new().name("magnifier".into()).spawn(move || unsafe { run(theirs, island as HWND, msg, ready) }).ok()?;
-        if started.recv_timeout(Duration::from_secs(3)) != Ok(true) {
-            log("magnifier: not available, the glass keeps a still picture");
-            return None;
-        }
+        std::thread::Builder::new().name("magnifier".into()).spawn(move || unsafe { run(theirs, island as HWND, msg) }).ok()?;
         Some(Grabber { shared })
     }
 
@@ -124,6 +124,16 @@ impl Grabber {
             job.area = area;
             job.pace = pace;
             // one picture of it is wanted even if nothing moved there: after the glass was off, or the island hidden
+            job.ask = job.ask.wrapping_add(1);
+        }
+        self.wake();
+    }
+
+    /// The magnifier made anew: the old one had the island in its pictures.
+    pub fn renew(&self) {
+        {
+            let mut job = lock(&self.shared.job);
+            job.anew = job.anew.wrapping_add(1);
             job.ask = job.ask.wrapping_add(1);
         }
         self.wake();
@@ -202,16 +212,17 @@ unsafe extern "system" fn on_picture(_hwnd: HWND, src: *mut c_void, head: MagIma
     })
 }
 
-/// The API, a hidden window and the magnifier control in it.
-struct Mag {
+/// The functions of the API.
+struct Api {
     set_source: unsafe extern "system" fn(HWND, RECT) -> BOOL,
-    host: HWND,
-    control: HWND,
-    size: (i32, i32),
+    set_filter: unsafe extern "system" fn(HWND, u32, i32, *mut HWND) -> BOOL,
+    set_callback: unsafe extern "system" fn(HWND, Option<ScalingCallback>) -> BOOL,
 }
 
-impl Mag {
-    unsafe fn start(island: HWND) -> Option<Mag> {
+const HOST_CLASS: &str = "DynamicIslandRsMagnifier";
+
+impl Api {
+    unsafe fn load() -> Option<Api> {
         let lib = LoadLibraryW(w("Magnification.dll").as_ptr());
         if lib.is_null() {
             return None;
@@ -219,39 +230,51 @@ impl Mag {
         type Plain = unsafe extern "system" fn() -> isize;
         let proc = |name: &[u8]| -> Option<Plain> { GetProcAddress(lib, name.as_ptr()) };
         let init: unsafe extern "system" fn() -> BOOL = std::mem::transmute::<Plain, _>(proc(b"MagInitialize\0")?);
-        let set_source: unsafe extern "system" fn(HWND, RECT) -> BOOL = std::mem::transmute::<Plain, _>(proc(b"MagSetWindowSource\0")?);
-        let set_filter: unsafe extern "system" fn(HWND, u32, i32, *mut HWND) -> BOOL = std::mem::transmute::<Plain, _>(proc(b"MagSetWindowFilterList\0")?);
-        let set_callback: unsafe extern "system" fn(HWND, Option<ScalingCallback>) -> BOOL = std::mem::transmute::<Plain, _>(proc(b"MagSetImageScalingCallback\0")?);
+        let set_source = std::mem::transmute::<Plain, unsafe extern "system" fn(HWND, RECT) -> BOOL>(proc(b"MagSetWindowSource\0")?);
+        let set_filter = std::mem::transmute::<Plain, unsafe extern "system" fn(HWND, u32, i32, *mut HWND) -> BOOL>(proc(b"MagSetWindowFilterList\0")?);
+        let set_callback = std::mem::transmute::<Plain, unsafe extern "system" fn(HWND, Option<ScalingCallback>) -> BOOL>(proc(b"MagSetImageScalingCallback\0")?);
         if init() == 0 {
             return None;
         }
-        let instance = GetModuleHandleW(null());
-        let class = w("DynamicIslandRsMagnifier");
+        let class = w(HOST_CLASS);
         let mut wc: WNDCLASSEXW = std::mem::zeroed();
         wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
         wc.lpfnWndProc = Some(DefWindowProcW);
-        wc.hInstance = instance;
+        wc.hInstance = GetModuleHandleW(null());
         wc.lpszClassName = class.as_ptr();
         RegisterClassExW(&wc);
+        Some(Api { set_source, set_filter, set_callback })
+    }
+}
+
+/// A hidden window with the magnifier control in it.
+struct Mag {
+    host: HWND,
+    control: HWND,
+    size: (i32, i32),
+}
+
+impl Mag {
+    /// `island` has to be on the screen already.
+    unsafe fn new(api: &Api, island: HWND) -> Option<Mag> {
+        let instance = GetModuleHandleW(null());
         let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
-        let host = CreateWindowExW(ex, class.as_ptr(), w("").as_ptr(), WS_POPUP, 0, 0, 64, 64, null_mut(), null_mut(), instance, null());
+        let host = CreateWindowExW(ex, w(HOST_CLASS).as_ptr(), w("").as_ptr(), WS_POPUP, 0, 0, 64, 64, null_mut(), null_mut(), instance, null());
         if host.is_null() {
             return None;
         }
         let control = CreateWindowExW(0, w("Magnifier").as_ptr(), w("").as_ptr(), WS_CHILD | WS_VISIBLE, 0, 0, 64, 64, host, null_mut(), instance, null());
-        if control.is_null() {
-            return None;
-        }
+        let mag = Mag { host, control, size: (64, 64) };
         let mut skip = [island];
         // 0 = MW_FILTERMODE_EXCLUDE
-        if set_filter(control, 0, 1, skip.as_mut_ptr()) == 0 || set_callback(control, Some(on_picture)) == 0 {
+        if control.is_null() || (api.set_filter)(control, 0, 1, skip.as_mut_ptr()) == 0 || (api.set_callback)(control, Some(on_picture)) == 0 {
             return None;
         }
-        Some(Mag { set_source, host, control, size: (64, 64) })
+        Some(mag)
     }
 
     /// The part `area` of the screen without the island: width, height and BGRA rows.
-    unsafe fn grab(&mut self, (x, y, width, height): Area) -> Option<(usize, usize, Vec<u8>)> {
+    unsafe fn grab(&mut self, api: &Api, (x, y, width, height): Area) -> Option<(usize, usize, Vec<u8>)> {
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -267,7 +290,7 @@ impl Mag {
             s.got = None;
         });
         let rect = RECT { left: x, top: y, right: x + width, bottom: y + height };
-        if (self.set_source)(self.control, rect) == 0 {
+        if (api.set_source)(self.control, rect) == 0 {
             return None;
         }
         SINK.with(|s| {
@@ -275,6 +298,15 @@ impl Mag {
             let (w, h) = s.got.take()?;
             Some((w, h, std::mem::take(&mut s.buf)))
         })
+    }
+}
+
+impl Drop for Mag {
+    fn drop(&mut self) {
+        // (the control goes with its host)
+        unsafe {
+            DestroyWindow(self.host);
+        }
     }
 }
 
@@ -292,13 +324,19 @@ unsafe fn in_step(since: Instant, pace: u32) {
     }
 }
 
-unsafe fn run(shared: Arc<Shared>, island: HWND, msg: u32, ready: mpsc::Sender<bool>) {
+unsafe fn run(shared: Arc<Shared>, island: HWND, msg: u32) {
     THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
-    let Some(mut mag) = Mag::start(island) else {
-        let _ = ready.send(false);
+    let give_up = || {
+        log("magnifier: not available, the glass keeps a still picture");
+        shared.dead.store(true, Ordering::Release);
+        shared.answered.notify_all();
+    };
+    let Some(api) = Api::load() else {
+        give_up();
         return;
     };
-    let _ = ready.send(true);
+    let mut mag: Option<Mag> = None;
+    let mut anew = 0;
     let mut last: Vec<u8> = Vec::new();
     let mut last_area = None;
     let mut changed_at = Instant::now();
@@ -312,9 +350,26 @@ unsafe fn run(shared: Arc<Shared>, island: HWND, msg: u32, ready: mpsc::Sender<b
         // the pace is counted from here, so that the time of taking the picture is part of it
         let started = Instant::now();
         let mut pause = None;
-        if let Some(area) = job.area {
+        if job.anew != anew {
+            anew = job.anew;
+            (mag, last_area, misses) = (None, None, 0);
+        }
+        // the magnifier is made only once the island is on the screen (see the top of this file)
+        if job.area.is_some() && mag.is_none() {
+            if IsWindowVisible(island) != 0 {
+                DwmFlush();
+                mag = Mag::new(&api, island);
+                if mag.is_none() {
+                    give_up();
+                    return;
+                }
+            } else {
+                pause = Some(CALM_MS);
+            }
+        }
+        if let (Some(area), Some(mag)) = (job.area, mag.as_mut()) {
             let asked = job.ask != done_ask;
-            match mag.grab(area) {
+            match mag.grab(&api, area) {
                 Some((width, height, bgra)) => {
                     if !works {
                         works = true;

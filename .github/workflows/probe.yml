@@ -1,0 +1,28 @@
+name: probe
+
+on:
+  push:
+    branches: [probe]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the program
+        run: cargo build --release
+      - name: Run it over a busy background and photograph the screen
+        run: cargo run --release --manifest-path probe/Cargo.toml -- target/release/dynamic-island.exe shots
+      - name: Send the pictures back
+        if: always()
+        shell: bash
+        run: |
+          git checkout -q --orphan probe-shots
+          git rm -rq --cached .
+          git add -f shots
+          git -c user.name=probe -c user.email=probe@users.noreply.github.com commit -qm shots
+          git push -qf origin HEAD:probe-shots
