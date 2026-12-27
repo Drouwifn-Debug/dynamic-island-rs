@@ -178,6 +178,13 @@ fn cursor() -> (i32, i32) {
     (p.x, p.y)
 }
 
+/// Where the pointer was when the mouse message being handled was made. By the time it is handled (a frame may have been
+/// drawing) the pointer can be somewhere else, and a quick click would land beside the button it was aimed at.
+fn message_pos() -> (i32, i32) {
+    let p = unsafe { GetMessagePos() };
+    (p as u16 as i16 as i32, (p >> 16) as u16 as i16 as i32)
+}
+
 unsafe fn present(st: &mut State, f: &Frame) {
     if f.w == 0 || f.h == 0 || !st.dib.ensure(f.w as i32, f.h as i32) {
         return;
@@ -794,11 +801,36 @@ unsafe fn drain_media(st: &mut State) {
 
 // ---------------------------------------------------------------------------------------------- window procedure
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_FRAME {
-        // always release the pacer, even if this frame cannot be drawn right now
+struct ReleasePacer;
+
+impl Drop for ReleasePacer {
+    fn drop(&mut self) {
         PACE_PENDING.store(false, Ordering::Release);
     }
+}
+
+/// Deals with what the mouse and the keyboard did. Windows hands out posted messages first, so while frames follow one
+/// another a click would wait until the movement is over: this is called before each of them.
+unsafe fn input_first() {
+    let mut m: MSG = std::mem::zeroed();
+    for _ in 0..16 {
+        if PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE | PM_QS_INPUT) == 0 {
+            break;
+        }
+        if m.message == WM_QUIT {
+            PostQuitMessage(m.wParam as i32);
+            break;
+        }
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // The pacer is released when this frame is done (or cannot be drawn right now), not before: the next one is asked
+    // for only then, so frames start in step with the screen and the queue has room for other messages in between.
+    // (an `if`, not `then_some`: that would make the guard for every message and drop it, releasing the pacer, at once)
+    let _release = if msg == WM_FRAME { Some(ReleasePacer) } else { None };
     if msg == WM_LIVE {
         // and the magnifier: the next picture may be announced again
         magnifier::POSTED.store(false, Ordering::Release);
@@ -920,7 +952,7 @@ unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) 
                 TrackMouseEvent(&mut t);
                 st.tracking = true;
             }
-            let (x, y) = cursor();
+            let (x, y) = message_pos();
             st.app.pointer_move(x, y);
             after(st);
             Some(0)
@@ -933,14 +965,14 @@ unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) 
         }
         WM_LBUTTONDOWN => {
             SetCapture(hwnd);
-            let (x, y) = cursor();
+            let (x, y) = message_pos();
             st.app.pointer_down(x, y);
             after(st);
             Some(0)
         }
         WM_LBUTTONUP => {
             ReleaseCapture();
-            let (x, y) = cursor();
+            let (x, y) = message_pos();
             st.app.pointer_up(x, y);
             after(st);
             Some(0)
@@ -1413,6 +1445,9 @@ pub fn run() {
 
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            if m.message == WM_FRAME {
+                input_first();
+            }
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }

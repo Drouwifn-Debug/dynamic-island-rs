@@ -16,7 +16,7 @@ use crate::lens::{render_lens, LensParams};
 use crate::liquid::{self, Capsule, Source};
 use crate::liveglass::{self, Area, LiveGlass, LivePic};
 use crate::lyrics::{LyrRequest, LyrResult};
-use crate::lookview::{Look, LookEvent, LookHit, LookView};
+use crate::lookview::{dark_ink, Look, LookEvent, LookHit, LookView};
 use crate::lyrview::LyrView;
 use crate::media::{Cmd, Cover, MediaState};
 use crate::field::FieldOut;
@@ -74,9 +74,10 @@ const TAB_FONT: f32 = 11.5;
 const TAB_H: f32 = TAB_FONT * LINE + 14.0;
 // with liquid glass the tabs sit in a capsule of glass
 const BAR_PAD: f32 = 5.0;
-const BAR_Y: f32 = TAB_Y - BAR_PAD;
 const BAR_H: f32 = TAB_H + 2.0 * BAR_PAD;
 const BAR_CY: f32 = TAB_Y + TAB_H / 2.0;
+/// where a click counts as a click on the bar (from, to): more than the bar itself, so that it is not missed
+const TAB_HIT: (f32, f32) = (2.0, 58.0);
 /// the droplet looks at a picture drawn this many times finer than the screen, so that what it magnifies stays sharp
 const LENS_K: f32 = 1.2;
 /// how long the droplet stays lifted after a click (s)
@@ -353,7 +354,6 @@ pub struct App {
     lens_x: Spring,
     lens_w: Spring,
     lift: Spring,
-    press: Spring,
     lens_hold: f32,
     /// where the pointer went down on the bar, and whether the droplet follows it now
     lens_from: f32,
@@ -367,6 +367,10 @@ pub struct App {
     bar_dark: bool,
     sec_a: Tween,
     sec_dy: Tween,
+    /// the contents that were on the screen when the tab changed, fading out over the new ones: picture, pixels from the
+    /// left of the panel and from the top of the contents, opacity
+    gone: Vec<(Pixmap, i32, f32, f32)>,
+    gone_a: Tween,
     // the tab "Система"
     sys: SysView,
     /// the tab "Вид": the settings of the look (the settings file has to be written)
@@ -463,6 +467,8 @@ pub struct App {
     /// live glass: pictures of the screen under the island keep coming, the glass of the shape of now is made from them
     live: Option<LivePic>,
     live_id: u32,
+    /// a picture that came while a tab was being changed: it is taken when the change is over
+    live_next: Option<LivePic>,
     live_glass: Option<(u64, Area, LiveGlass)>,
     /// the blurred picture, kept for the shapes of a spring
     live_soft: Option<liveglass::Blurred>,
@@ -520,6 +526,7 @@ pub struct App {
     // the light of the rim follows the pointer
     light: (f32, f32),
     rim_dir: (f32, f32),
+    rim: compose::RimCache,
     light_at: f32,
     light_dirty: bool,
     outside_t: f32,
@@ -666,7 +673,6 @@ impl App {
             lens_x: Spring::new(first.0 + first.1 / 2.0),
             lens_w: Spring::new(first.1),
             lift: Spring::new(0.0),
-            press: Spring::new(0.0),
             lens_hold: 0.0,
             lens_from: 0.0,
             lens_drag: false,
@@ -676,6 +682,8 @@ impl App {
             bar_dark: true,
             sec_a: Tween::new(1.0),
             sec_dy: Tween::new(0.0),
+            gone: Vec::new(),
+            gone_a: Tween::new(0.0),
             sys: SysView::new(),
             snd: SoundView::new(),
             look,
@@ -746,6 +754,7 @@ impl App {
             glass: None,
             live: None,
             live_id: 0,
+            live_next: None,
             live_glass: None,
             live_soft: None,
             frame_ms: 0.0,
@@ -790,6 +799,7 @@ impl App {
             player: None,
             light: LIGHT_DEFAULT,
             rim_dir: RIM_DEFAULT,
+            rim: Default::default(),
             light_at: 0.0,
             light_dirty: false,
             outside_t: 0.0,
@@ -1357,6 +1367,12 @@ impl App {
         self.tab
     }
 
+    /// The contents of the tab that was left are still fading out; a live picture waits for the change of tabs to end.
+    #[cfg(test)]
+    pub fn changing(&self) -> (bool, bool) {
+        (!self.gone.is_empty(), self.live_next.is_some())
+    }
+
     pub fn take_stats(&mut self) -> RenderStats {
         std::mem::take(&mut self.stats)
     }
@@ -1443,6 +1459,7 @@ impl App {
 
     /// The live glass is given up: the platform has no pictures without the island in them.
     pub fn drop_live(&mut self) {
+        self.live_next = None;
         if self.live.take().is_some() {
             self.live_glass = None;
             self.live_soft = None;
@@ -1458,6 +1475,13 @@ impl App {
         if !self.look.look.glass {
             return;
         }
+        // drawing the glass of the whole panel from a new picture takes several frames' worth of time: in the middle of a
+        // change of tabs that shows as a stutter, so the picture waits until the change is over (under half a second)
+        if self.live.is_some() && self.switching() {
+            self.live_next = Some(pic);
+            return;
+        }
+        self.live_next = None;
         let first = self.live.is_none();
         self.live = Some(pic);
         self.live_id = self.live_id.wrapping_add(1);
@@ -1759,6 +1783,7 @@ impl App {
                         }
                     } else {
                         self.live = None;
+                        self.live_next = None;
                         self.live_glass = None;
                         self.live_soft = None;
                         self.bd.go(0.0, 0.16, Ease::Linear);
@@ -1849,9 +1874,11 @@ impl App {
         }
         match h {
             Hit::Tab(i) => {
-                // the droplet lifts off the bar and goes to the pressed tab at once
+                // the tab opens at once (not when the button is let go), the droplet lifts off the bar and goes there; held
+                // and moved along the bar, it follows the pointer
                 self.lens_from = self.local((sx as f32, sy as f32)).0;
                 self.lens_drag = false;
+                self.set_tab(i);
                 self.aim_lens(i);
             }
             Hit::More(mh) => {
@@ -1921,7 +1948,7 @@ impl App {
             return;
         }
         if let Some(Hit::Tab(_)) = d {
-            self.release_lens(d, h);
+            self.release_lens();
             return;
         }
         if d != Some(h) {
@@ -2217,6 +2244,8 @@ impl App {
         }
         self.sec_a.set(1.0);
         self.sec_dy.set(0.0);
+        self.gone.clear();
+        self.gone_a.set(0.0);
         if self.tab == TAB_SYS {
             self.sys.reset();
         }
@@ -2234,13 +2263,59 @@ impl App {
         }
     }
 
-    /// A tab was chosen: the droplet glides to it, the labels change colour (240 ms), the old contents vanish at once and the
-    /// new ones fade in while they glide up 10 px (240 ms).
-    fn set_tab(&mut self, i: usize) {
-        use Ease::*;
-        if i == self.tab || i >= TABS.len() || self.phase != Phase::Open {
+    /// Where the picture of the player goes (pixels from the left of the panel and from the top of the contents).
+    fn player_place(&self) -> (i32, f32) {
+        let s = self.scale;
+        let s2 = s * self.pl_k.v;
+        let dl = ((PL_MID.0 + self.pl_dx.v) * s - (PL_MID.0 - PL_BOX.0) * s2).round() as i32;
+        let dt = (PL_MID.1 * s - (PL_MID.1 - PL_BOX.1) * s2).round();
+        (dl, dt)
+    }
+
+    /// The contents on the screen stay for a moment and fade out under the new ones, so that a change of tabs never shows
+    /// an empty panel.
+    fn keep_leaving(&mut self) {
+        let s = self.scale;
+        // (a second change before the new contents have come: they leave from as far as they got)
+        let from = self.sec_a.v.clamp(0.0, 1.0);
+        if !self.gone.is_empty() && self.gone_a.v >= from {
             return;
         }
+        let sdy = self.sec_dy.v * s;
+        let mut gone = Vec::new();
+        if self.tab == TAB_MUSIC {
+            if let Some(c) = self.card.take() {
+                if self.card_a.v > 0.003 {
+                    gone.push((c, ((CARD_R.0 + self.card_dx.v) * s).round() as i32, sdy + CARD_R.1 * s, self.card_a.v));
+                }
+            }
+            if let Some((_, p)) = self.player.take() {
+                let (dl, dt) = self.player_place();
+                gone.push((p, dl, sdy + dt, 1.0));
+            }
+            if let Some((_, p)) = self.lyrbtn.take() {
+                let r = self.lyr_rect();
+                gone.push((p, ((r.0 - LB_PAD) * s).round() as i32, sdy + (r.1 - LB_PAD) * s, 1.0));
+            }
+        } else if let Some((_, p)) = self.tab_pix.take() {
+            gone.push((p, (SEC.0 * s).round() as i32, sdy + SEC.1 * s, 1.0));
+        }
+        if gone.is_empty() {
+            return;
+        }
+        self.gone = gone;
+        self.gone_a.set(from);
+        self.gone_a.go(0.0, 0.14, Ease::Linear);
+    }
+
+    /// A tab was chosen: the droplet glides to it, the labels change colour (240 ms), the old contents fade out and the new
+    /// ones fade in over them while they glide up 10 px.
+    fn set_tab(&mut self, i: usize) {
+        use Ease::*;
+        if i == self.tab || i >= TABS.len() || !matches!(self.phase, Phase::Open | Phase::Opening) {
+            return;
+        }
+        self.keep_leaving();
         let prev = self.tab;
         self.tab = i;
         self.aim_lens(i);
@@ -2249,9 +2324,9 @@ impl App {
             t.go(if k == i { 1.0 } else { 0.0 }, 0.24, Linear);
         }
         self.sec_a.set(0.0);
-        self.sec_a.go(1.0, 0.24, Linear);
+        self.sec_a.go(1.0, 0.22, CubicOut);
         self.sec_dy.set(10.0);
-        self.sec_dy.go(0.0, 0.24, CubicOut);
+        self.sec_dy.go(0.0, 0.26, CubicOut);
         // the tab "Система" starts from grey placeholders; the music tab shows the lyrics where the song is now
         if i == TAB_SYS {
             self.sys.reset();
@@ -2260,38 +2335,23 @@ impl App {
         if i == TAB_MUSIC && self.lyr_on {
             self.lyr.resume(self.position_ms() / 1000.0);
         }
-        if prev == TAB_MUSIC {
-            self.down = None;
-            self.drag_frac = None;
+        match prev {
+            TAB_MUSIC => self.drag_frac = None,
+            TAB_SND => self.snd.leave(),
+            TAB_TODO => self.todo.leave(),
+            TAB_CLIP => self.clip.leave(),
+            TAB_SITES => self.sites.leave(),
+            TAB_WEATHER => self.weather.leave(),
+            TAB_MORE => self.more.leave(),
+            TAB_LOOK => {
+                self.look.leave();
+                self.apply_look();
+            }
+            _ => {}
         }
-        if prev == TAB_SND {
+        // a press on something of the old tab ends with it (a press on the bar goes on: the droplet can be dragged)
+        if !matches!(self.down, Some(Hit::Tab(_))) {
             self.down = None;
-            self.snd.leave();
-        }
-        if prev == TAB_TODO {
-            self.down = None;
-            self.todo.leave();
-        }
-        if prev == TAB_CLIP {
-            self.down = None;
-            self.clip.leave();
-        }
-        if prev == TAB_SITES {
-            self.down = None;
-            self.sites.leave();
-        }
-        if prev == TAB_WEATHER {
-            self.down = None;
-            self.weather.leave();
-        }
-        if prev == TAB_MORE {
-            self.down = None;
-            self.more.leave();
-        }
-        if prev == TAB_LOOK {
-            self.down = None;
-            self.look.leave();
-            self.apply_look();
         }
         if i == TAB_LOOK {
             self.look.enter();
@@ -2319,8 +2379,8 @@ impl App {
     /// Sends the droplet to tab `i`.
     fn aim_lens(&mut self, i: usize) {
         if let Some(&(x, w)) = self.tabs.get(i) {
-            self.lens_x.tune(0.40, 0.74);
-            self.lens_w.tune(0.40, 0.80);
+            self.lens_x.tune(0.34, 0.80);
+            self.lens_w.tune(0.34, 0.84);
             self.lens_x.set_target(x + w / 2.0);
             self.lens_w.set_target(w);
         }
@@ -2329,7 +2389,6 @@ impl App {
     /// The droplet lies on the open tab, still.
     fn rest_lens(&mut self) {
         self.lift.snap(0.0);
-        self.press.snap(0.0);
         self.lens_hold = 0.0;
         self.lens_drag = false;
     }
@@ -2360,24 +2419,25 @@ impl App {
         self.dirty = true;
     }
 
-    /// The button is let go: after a drag the tab under the droplet opens, after a click the clicked one.
-    fn release_lens(&mut self, down: Option<Hit>, up: Hit) {
-        let i = if self.lens_drag {
-            self.pointer.map_or(self.tab, |p| self.nearest_tab(self.local(p).0))
-        } else {
-            match up {
-                Hit::Tab(i) if down == Some(up) => i,
-                _ => self.tab,
-            }
-        };
-        self.lens_drag = false;
-        self.lens_hold = LENS_HOLD;
-        self.set_tab(i);
+    /// The button is let go: after a drag along the bar the tab under the droplet opens (a click has opened its tab already).
+    fn release_lens(&mut self) {
+        if std::mem::take(&mut self.lens_drag) {
+            let i = self.pointer.map_or(self.tab, |p| self.nearest_tab(self.local(p).0));
+            self.set_tab(i);
+            self.lens_hold = LENS_HOLD;
+        }
+        // (also after a click on the open tab: the droplet is seen to come up and go down again)
+        self.lens_hold = self.lens_hold.max(LENS_HOLD * 0.5);
         self.aim_lens(self.tab);
     }
 
     fn lens_moving(&self) -> bool {
-        self.lens_hold > 0.0 || !self.lens_x.settled() || !self.lens_w.settled() || !self.lift.near(0.004, 0.04) || !self.press.near(0.004, 0.04)
+        self.lens_hold > 0.0 || !self.lens_x.settled() || !self.lens_w.settled() || !self.lift.near(0.004, 0.04)
+    }
+
+    /// A tab is being changed: the droplet travels, the contents cross-fade.
+    fn switching(&self) -> bool {
+        self.phase == Phase::Open && (self.lens_moving() || self.sec_a.active() || self.gone_a.active())
     }
 
     /// The droplet: lifted off the bar while it is held or travels, down again when it has arrived. True while it moves.
@@ -2386,7 +2446,7 @@ impl App {
             return false;
         }
         self.lens_hold = (self.lens_hold - dt).max(0.0);
-        let held = matches!(self.down, Some(Hit::Tab(_))) && self.phase == Phase::Open;
+        let held = matches!(self.down, Some(Hit::Tab(_))) && matches!(self.phase, Phase::Opening | Phase::Open);
         let up = held || self.lens_hold > 0.0 || (self.lens_x.x - self.lens_x.target).abs() > 6.0;
         let to = if up { 1.0 } else { 0.0 };
         if self.lift.target != to {
@@ -2394,15 +2454,13 @@ impl App {
             if up {
                 self.lift.tune(0.24, 0.85);
             } else {
-                self.lift.tune(0.38, 0.62);
+                self.lift.tune(0.32, 0.72);
             }
             self.lift.set_target(to);
         }
-        self.press.set_target(if held { 1.0 } else { 0.0 });
-        self.press.tune(0.30, 0.75);
         let moving = self.lens_moving();
         if moving {
-            for (sp, dx, dv) in [(&mut self.lens_x, 0.15, 1.2), (&mut self.lens_w, 0.15, 1.2), (&mut self.lift, 0.004, 0.04), (&mut self.press, 0.004, 0.04)] {
+            for (sp, dx, dv) in [(&mut self.lens_x, 0.15, 1.2), (&mut self.lens_w, 0.15, 1.2), (&mut self.lift, 0.004, 0.04)] {
                 sp.step(dt);
                 if sp.near(dx, dv) {
                     sp.finish();
@@ -2472,6 +2530,7 @@ impl App {
         self.player = None;
         self.card = None;
         self.tab_pix = None;
+        self.gone.clear();
         self.snd.leave();
         self.todo.leave();
         self.clip.leave();
@@ -2526,6 +2585,22 @@ impl App {
         let r = (11.0 + m[0] as f32 * k).min(255.0).round();
         let g = (11.0 + m[1] as f32 * k).min(255.0).round();
         let b = (15.0 + m[2] as f32 * k).min(255.0).round();
+        // the closed pill may have a colour and a transparency of its own
+        let pill = !self.expanded && matches!(self.phase, Phase::Collapsed | Phase::Wait);
+        if pill {
+            let (colour, cover) = (l.pill_rgb(), l.pill_cover());
+            let dark = l.pill_own && {
+                // what is behind the pill: known only while the glass is live
+                let behind = if self.live_on() { self.live_luma } else { 0.3 };
+                dark_ink(colour.unwrap_or([r as u8, g as u8, b as u8]), cover / 255.0, behind, self.pill.dark())
+            };
+            self.dirty |= self.pill.set_dark(dark);
+            if l.pill_own {
+                let [r, g, b] = colour.map_or([r, g, b], |c| c.map(|v| v as f32));
+                self.tint.go([r, g, b, cover], dur, Ease::CubicOut);
+                return;
+            }
+        }
         let closing = self.phase == Phase::Closing;
         let live = self.live_on();
         let a = match &self.glass {
@@ -2558,7 +2633,10 @@ impl App {
 
     /// The colour wash (two soft glows) shows with a theme or a cover, on the open panel and on the pill that plays music.
     fn rewash(&mut self) {
-        let show = self.look.look.glass && (self.expanded || self.media.active);
+        let l = self.look.look;
+        // a colour chosen for the closed pill is not washed over with the colour of the song
+        let painted = l.pill_own && !self.expanded && l.pill_rgb().is_some();
+        let show = l.glass && (self.expanded || self.media.active) && !painted;
         // on the live pill less, so that what is under it shows
         let amount = if self.expanded { 0.72 } else if self.live_on() { 0.36 } else { 0.6 };
         match self.base_tint() {
@@ -2618,92 +2696,107 @@ impl App {
         }
         match self.phase {
             Phase::Collapsed => Hit::Pill,
-            Phase::Open => {
-                let (x, y) = self.local(p);
-                // the dialog "Новый сайт" dims the whole panel: the tabs and the close button are under it
-                if self.tab == TAB_SITES && self.sites.modal() {
-                    return Hit::Sites(self.sites.hit_test(x - SEC.0, y - SEC.1).unwrap_or(SitesHit::Dim));
-                }
-                if inside(CLOSE_R, x, y) {
-                    return Hit::Close;
-                }
-                if self.tab == TAB_MUSIC && inside(self.lyr_rect(), x, y) {
-                    return Hit::Lyr;
-                }
-                let (top, height) = if self.look.look.glass { (BAR_Y, BAR_H) } else { (TAB_Y, TAB_H) };
-                if y >= top && y < top + height && self.tab != TAB_TIMER {
-                    for (i, (tx, tw)) in self.tabs.iter().enumerate() {
-                        if x >= *tx && x < tx + tw {
-                            return Hit::Tab(i);
-                        }
-                    }
-                }
-                // the rest belongs to the music tab
-                if self.tab != TAB_MUSIC {
-                    if self.tab == TAB_MORE {
-                        if let Some(h) = self.more.hit_test(x - SEC.0, y - SEC.1) {
-                            return Hit::More(h);
-                        }
-                    }
-                    if self.tab == TAB_TIMER {
-                        if let Some(h) = self.timer_view.hit_test(x - SEC.0, y - SEC.1) {
-                            return Hit::Timer(h);
-                        }
-                    }
-                    if self.tab == TAB_LOOK {
-                        if let Some(h) = self.look.hit_test(x - SEC.0, y - SEC.1) {
-                            return Hit::Look(h);
-                        }
-                    }
-                    if self.tab == TAB_SND {
-                        if let Some(h) = self.snd.hit_test(x - SEC.0, y - SEC.1) {
-                            return Hit::Snd(h);
-                        }
-                    }
-                    if self.tab == TAB_TODO {
-                        if let Some(h) = self.todo.hit_test(x - SEC.0, y - SEC.1) {
-                            return Hit::Todo(h);
-                        }
-                    }
-                    if self.tab == TAB_CLIP {
-                        if let Some(h) = self.clip.hit_test(x - SEC.0, y - SEC.1) {
-                            return Hit::Clip(h);
-                        }
-                    }
-                    if self.tab == TAB_SITES {
-                        if let Some(h) = self.sites.hit_test(x - SEC.0, y - SEC.1) {
-                            return Hit::Sites(h);
-                        }
-                    }
-                    if self.tab == TAB_WEATHER {
-                        if let Some(h) = self.weather.hit_test(x - SEC.0, y - SEC.1) {
-                            return Hit::Weather(h);
-                        }
-                    }
-                    return Hit::Panel;
-                }
-                if inside(self.pr(PLAY_R), x, y) {
-                    return Hit::Play;
-                }
-                if inside(self.pr(PREV_R), x, y) {
-                    return Hit::Prev;
-                }
-                if inside(self.pr(NEXT_R), x, y) {
-                    return Hit::Next;
-                }
-                if inside(self.pr(PROG_R), x, y) {
-                    return Hit::Prog;
-                }
-                if inside(self.pr(VOL_R), x, y) {
-                    return Hit::Vol;
-                }
-                if inside(self.pr(MUTE_R), x, y) {
-                    return Hit::Mute;
-                }
-                Hit::Panel
-            }
+            Phase::Open => self.panel_hit(p),
+            // a click while the panel is still growing is not lost: it answers as soon as its contents are seen
+            Phase::Opening if self.content.v > 0.5 => self.panel_hit(p),
             _ => Hit::Panel,
         }
+    }
+
+    /// The tab under `x` (DIP): each gap between two names belongs half to each of them, the ends reach the ends of the bar.
+    fn tab_at(&self, x: f32) -> Option<usize> {
+        let (first, last) = (self.tabs[0], self.tabs[self.tabs.len() - 1]);
+        if x < first.0 - BAR_PAD || x >= last.0 + last.1 + BAR_PAD {
+            return None;
+        }
+        // the names are 2 px apart
+        Some(self.tabs.iter().position(|&(tx, tw)| x < tx + tw + 1.0).unwrap_or(self.tabs.len() - 1))
+    }
+
+    /// What is under the pointer `p` on the open panel.
+    fn panel_hit(&self, p: (f32, f32)) -> Hit {
+        let (x, y) = self.local(p);
+        // while the panel is opening its contents glide up into place
+        let y = y - self.content_dy.v;
+        // the dialog "Новый сайт" dims the whole panel: the tabs and the close button are under it
+        if self.tab == TAB_SITES && self.sites.modal() {
+            return Hit::Sites(self.sites.hit_test(x - SEC.0, y - SEC.1).unwrap_or(SitesHit::Dim));
+        }
+        if inside(CLOSE_R, x, y) {
+            return Hit::Close;
+        }
+        if self.tab == TAB_MUSIC && inside(self.lyr_rect(), x, y) {
+            return Hit::Lyr;
+        }
+        // the whole strip at the top is the bar: a click a little above or below the names counts
+        if y >= TAB_HIT.0 && y < TAB_HIT.1 && self.tab != TAB_TIMER {
+            if let Some(i) = self.tab_at(x) {
+                return Hit::Tab(i);
+            }
+        }
+        // the rest belongs to the music tab
+        if self.tab != TAB_MUSIC {
+            if self.tab == TAB_MORE {
+                if let Some(h) = self.more.hit_test(x - SEC.0, y - SEC.1) {
+                    return Hit::More(h);
+                }
+            }
+            if self.tab == TAB_TIMER {
+                if let Some(h) = self.timer_view.hit_test(x - SEC.0, y - SEC.1) {
+                    return Hit::Timer(h);
+                }
+            }
+            if self.tab == TAB_LOOK {
+                if let Some(h) = self.look.hit_test(x - SEC.0, y - SEC.1) {
+                    return Hit::Look(h);
+                }
+            }
+            if self.tab == TAB_SND {
+                if let Some(h) = self.snd.hit_test(x - SEC.0, y - SEC.1) {
+                    return Hit::Snd(h);
+                }
+            }
+            if self.tab == TAB_TODO {
+                if let Some(h) = self.todo.hit_test(x - SEC.0, y - SEC.1) {
+                    return Hit::Todo(h);
+                }
+            }
+            if self.tab == TAB_CLIP {
+                if let Some(h) = self.clip.hit_test(x - SEC.0, y - SEC.1) {
+                    return Hit::Clip(h);
+                }
+            }
+            if self.tab == TAB_SITES {
+                if let Some(h) = self.sites.hit_test(x - SEC.0, y - SEC.1) {
+                    return Hit::Sites(h);
+                }
+            }
+            if self.tab == TAB_WEATHER {
+                if let Some(h) = self.weather.hit_test(x - SEC.0, y - SEC.1) {
+                    return Hit::Weather(h);
+                }
+            }
+            return Hit::Panel;
+        }
+        if inside(self.pr(PLAY_R), x, y) {
+            return Hit::Play;
+        }
+        if inside(self.pr(PREV_R), x, y) {
+            return Hit::Prev;
+        }
+        if inside(self.pr(NEXT_R), x, y) {
+            return Hit::Next;
+        }
+        if inside(self.pr(PROG_R), x, y) {
+            return Hit::Prog;
+        }
+        if inside(self.pr(VOL_R), x, y) {
+            return Hit::Vol;
+        }
+        if inside(self.pr(MUTE_R), x, y) {
+            return Hit::Mute;
+        }
+        Hit::Panel
     }
 
     fn drag_progress(&mut self) {
@@ -2766,7 +2859,7 @@ impl App {
     /// Moves the layers of the island. Returns true while something moves.
     fn step_layers(&mut self, dt: f32) -> bool {
         let mut busy = false;
-        for t in [&mut self.bd, &mut self.wash, &mut self.content, &mut self.content_dy, &mut self.compact, &mut self.sweep_x, &mut self.sweep_a, &mut self.pl_dx, &mut self.pl_k, &mut self.card_dx, &mut self.card_a, &mut self.lyr_btn, &mut self.sec_a, &mut self.sec_dy] {
+        for t in [&mut self.bd, &mut self.wash, &mut self.content, &mut self.content_dy, &mut self.compact, &mut self.sweep_x, &mut self.sweep_a, &mut self.pl_dx, &mut self.pl_k, &mut self.card_dx, &mut self.card_a, &mut self.lyr_btn, &mut self.sec_a, &mut self.sec_dy, &mut self.gone_a] {
             busy |= t.step(dt);
         }
         for t in self.tab_a.iter_mut() {
@@ -2781,7 +2874,7 @@ impl App {
     }
 
     fn layers_anim(&self) -> bool {
-        [&self.bd, &self.wash, &self.content, &self.content_dy, &self.compact, &self.sweep_x, &self.sweep_a, &self.pl_dx, &self.pl_k, &self.card_dx, &self.card_a, &self.lyr_btn, &self.sec_a, &self.sec_dy]
+        [&self.bd, &self.wash, &self.content, &self.content_dy, &self.compact, &self.sweep_x, &self.sweep_a, &self.pl_dx, &self.pl_k, &self.card_dx, &self.card_a, &self.lyr_btn, &self.sec_a, &self.sec_dy, &self.gone_a]
             .iter()
             .any(|t| t.active())
             || self.tab_a.iter().any(|t| t.active())
@@ -2844,7 +2937,17 @@ impl App {
             changed = true;
         }
         busy |= self.glass_stale;
-        if self.strip_stale && self.expanded && self.clock - self.strip_at >= 0.1 {
+        // the change of tabs is over: what was put aside for it comes now
+        if !self.switching() {
+            if let Some(p) = self.live_next.take() {
+                self.provide_live(p);
+                changed = true;
+            }
+        }
+        if !self.gone.is_empty() && !self.gone_a.active() {
+            self.gone.clear();
+        }
+        if self.strip_stale && self.expanded && !self.switching() && self.clock - self.strip_at >= 0.1 {
             self.strip_stale = false;
             self.strip_at = self.clock;
             self.strip_epoch = self.strip_epoch.wrapping_add(1);
@@ -3136,7 +3239,7 @@ impl App {
         let t2 = std::time::Instant::now();
         self.stats.build_ms += (t2 - t0).as_secs_f32() * 1000.0;
 
-        compose::rim(&mut out, shape, self.rim_dir, s, self.look.look.glass);
+        self.rim.draw(&mut out, shape, self.rim_dir, s, self.look.look.glass);
         self.stats.rim_ms += t2.elapsed().as_secs_f32() * 1000.0;
         self.stats.frames += 1;
         let spent = t0.elapsed().as_secs_f32() * 1000.0;
@@ -3164,7 +3267,7 @@ impl App {
         if glass {
             // the plate shows while the droplet is down, the accent of the open tab fades as it rises
             let (plate, ink) = ((1.0 - self.lift.x * 3.0).clamp(0.0, 1.0), (1.0 - self.lift.x * 2.0).clamp(0.0, 1.0));
-            (q(plate), q(ink), q(self.lift.x.min(0.0)), lifted, q(self.press.x)).hash(&mut h);
+            (q(plate), q(ink), q(self.lift.x.min(0.0)), lifted).hash(&mut h);
             if plate > 0.003 {
                 (q(self.lens_x.x), q(self.lens_w.x)).hash(&mut h);
             }
@@ -3414,7 +3517,7 @@ impl App {
             _ => None,
         };
         let mat = Material { glass, tint: self.tint.value(), wash: if self.wash.v > 0.004 { Some((self.wash_rgb, self.wash.v)) } else { None }, shine: if self.look.look.glass { 1.0 } else { 0.5 } };
-        let mut layers: Vec<LayerRef> = Vec::with_capacity(7);
+        let mut layers: Vec<LayerRef> = Vec::with_capacity(10);
         if let Some((l, ox, oy)) = &compact {
             layers.push(LayerRef { pix: l, left: *ox, top: *oy as f32, alpha: self.compact.v });
         }
@@ -3422,6 +3525,12 @@ impl App {
             let dy = top as f32 + self.content_dy.v * s;
             // when the tab changes, the new contents fade in and glide up a little
             let (sec_a, sdy) = (content_a * self.sec_a.v, self.sec_dy.v * s);
+            // the contents of the tab that was left are still fading out, under the new ones
+            if self.gone_a.v > 0.003 {
+                for (p, x, y, a) in &self.gone {
+                    layers.push(LayerRef { pix: p, left: left + x, top: dy + y, alpha: content_a * a * self.gone_a.v });
+                }
+            }
             if self.tab == TAB_MUSIC {
                 // behind everything: the lyrics card (it slides away and fades when the lyrics are off)
                 if self.card_a.v > 0.003 {
@@ -3431,9 +3540,7 @@ impl App {
                 }
                 // the player: it is drawn at its own size, and put so that its middle lands where it should
                 if let Some((_, p)) = &self.player {
-                    let s2 = s * self.pl_k.v;
-                    let dl = ((PL_MID.0 + self.pl_dx.v) * s - (PL_MID.0 - PL_BOX.0) * s2).round() as i32;
-                    let dt = (PL_MID.1 * s - (PL_MID.1 - PL_BOX.1) * s2).round();
+                    let (dl, dt) = self.player_place();
                     layers.push(LayerRef { pix: p, left: left + dl, top: dy + sdy + dt, alpha: sec_a });
                 }
                 // the "Текст" button lies over the card and does not hide with it
@@ -3663,7 +3770,7 @@ impl App {
     }
 
     /// The bar around the tabs in a picture of `s` pixels per DIP, grown a little by `press`.
-    fn bar_capsule(&self, s: f32, press: f32) -> Capsule {
+    fn bar_capsule(&self, s: f32) -> Capsule {
         let (first, last) = (self.tabs[0], self.tabs[self.tabs.len() - 1]);
         let (x0, x1) = (first.0 - BAR_PAD, last.0 + last.1 + BAR_PAD);
         let bend = self.bend();
@@ -3671,8 +3778,8 @@ impl App {
         Capsule {
             cx: (x0 + x1) / 2.0 * s,
             cy: BAR_CY * s,
-            w: (x1 - x0) * (1.0 + 0.012 * press) * s,
-            h: BAR_H * (1.0 + 0.045 * press) * s,
+            w: (x1 - x0) * s,
+            h: BAR_H * s,
             mag: 1.0,
             bevel: 14.0 * s,
             bend: 0.9 * bend,
@@ -3695,7 +3802,7 @@ impl App {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let Some((key, _, light)) = &self.strip else { return };
         let (tint, k) = self.bar_paint();
-        (key, q(self.press.x), self.look.look.refract, self.tab == TAB_TIMER, tint, k.to_bits()).hash(&mut h);
+        (key, self.look.look.refract, self.tab == TAB_TIMER, tint, k.to_bits()).hash(&mut h);
         let key = h.finish();
         if matches!(&self.bar, Some((k, _)) if *k == key) {
             return;
@@ -3704,7 +3811,7 @@ impl App {
         let mut p = pm(light.width(), light.height());
         let src = Source { pix: light, x: 0.0, y: 0.0, k: 1.0 };
         if self.tab != TAB_TIMER {
-            liquid::draw(&mut p, &src, &self.bar_capsule(s, self.press.x), false);
+            liquid::draw(&mut p, &src, &self.bar_capsule(s), false);
         }
         let d = CLOSE_D * s;
         let bend = self.bend();
@@ -3719,7 +3826,7 @@ impl App {
         self.bar = Some((key, p));
     }
 
-    /// The picture the droplet looks at: the panel, the pressed bar and the names of the tabs in the accent, drawn finer.
+    /// The picture the droplet looks at: the panel, the bar and the names of the tabs in the accent, drawn finer.
     fn ensure_lens_src(&mut self) {
         use std::hash::{Hash, Hasher};
         self.ensure_strip();
@@ -3734,7 +3841,7 @@ impl App {
         let mut p = pm((PANEL_W * s2).round() as u32, (CHROME_H * s2).round() as u32);
         let finer = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
         p.draw_pixmap(0, 0, real.as_ref(), &finer, Transform::from_scale(LENS_K, LENS_K), None);
-        liquid::draw(&mut p, &Source { pix: light, x: 0.0, y: 0.0, k: 1.0 / LENS_K }, &self.bar_capsule(s2, 1.0), false);
+        liquid::draw(&mut p, &Source { pix: light, x: 0.0, y: 0.0, k: 1.0 / LENS_K }, &self.bar_capsule(s2), false);
         let ink = self.tab_inks().1;
         for (i, name) in TABS.iter().enumerate() {
             let (tx, tw) = self.tabs[i];
@@ -3749,35 +3856,36 @@ impl App {
     fn draw_droplet(&mut self, out: &mut Pixmap, left: f32, top: f32, alpha: f32) {
         let l = self.lift.x;
         let dialog = self.tab == TAB_SITES && self.sites.dialog_visible();
-        if l <= 0.004 || !self.look.look.glass || self.tab == TAB_TIMER || dialog || !matches!(self.phase, Phase::Open | Phase::Closing) {
+        if l <= 0.004 || !self.look.look.glass || self.tab == TAB_TIMER || dialog || !matches!(self.phase, Phase::Opening | Phase::Open | Phase::Closing) {
             return;
         }
         self.ensure_lens_src();
         let s = self.scale;
         let up = l.clamp(0.0, 1.0);
         let bend = self.bend();
-        // a drop stretches along the way it moves and gets thinner
-        let stretch = (self.lens_x.v.abs() * 0.016).min(18.0) * up;
+        // a drop stretches a little along the way it moves and gets thinner
+        let stretch = (self.lens_x.v.abs() * 0.012).min(12.0) * up;
         let rest = BAR_H - 6.0;
-        let w = self.lens_w.x * (1.0 + 0.24 * l) + stretch;
-        let h = rest + (BAR_H * 1.38 - rest) * l - stretch * 0.22;
+        let w = self.lens_w.x * (1.0 + 0.12 * l) + stretch;
+        let h = rest + (BAR_H * 1.28 - rest) * l - stretch * 0.22;
+        // the rim bends and splits only a narrow band: a wide one would drag shreds of the neighbouring names into the drop
         let drop = Capsule {
             cx: left + self.lens_x.x * s,
             cy: top + BAR_CY * s,
             w: w * s,
             h: h * s,
-            mag: 1.0 + 0.18 * up,
-            bevel: h * 0.40 * s,
-            bend: 0.80 * bend * up,
-            chroma: 0.30 * bend * up,
+            mag: 1.0 + 0.09 * up,
+            bevel: h * 0.22 * s,
+            bend: 0.32 * bend * up,
+            chroma: 0.14 * bend * up,
             frost: 0.0,
             tint: [255; 3],
             rim: 0.9 * up,
             glow: 0.07,
-            shade: 0.42 * up,
+            shade: 0.14 * up,
             core: BAR_H / 2.0 * s,
-            prism: 0.45 * up,
-            shadow: 0.28 * up,
+            prism: 0.40 * up,
+            shadow: 0.24 * up,
             alpha: alpha * (l * 3.0).min(1.0),
         };
         let Some((_, p)) = &self.lens_src else { return };

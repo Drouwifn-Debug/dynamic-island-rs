@@ -501,9 +501,73 @@ pub fn rim(out: &mut Pixmap, sh: Shape, dir: (f32, f32), s: f32, glow: bool) {
     }
 }
 
+/// The rim of a shape that stays, drawn once: its pixels are laid over each new frame. Drawing the gradient strokes anew
+/// costs a few milliseconds, laying over what they left costs next to nothing.
+#[derive(Default)]
+pub struct RimCache {
+    key: Option<[u32; 11]>,
+    /// the pixels the rim touches: where (in pixels from the start of the picture) and what (premultiplied)
+    pixels: Option<Vec<(u32, [u8; 4])>>,
+}
+
+impl RimCache {
+    /// The same as `rim`, but cheap from the third frame of an unchanged shape on.
+    pub fn draw(&mut self, out: &mut Pixmap, sh: Shape, dir: (f32, f32), s: f32, glow: bool) {
+        let key = [out.width(), out.height(), sh.x.to_bits(), sh.y.to_bits(), sh.w.to_bits(), sh.h.to_bits(), sh.r.to_bits(), dir.0.to_bits(), dir.1.to_bits(), s.to_bits(), glow as u32];
+        if self.key != Some(key) {
+            // seen for the first time (the island may be moving): drawn straight into the picture
+            self.key = Some(key);
+            self.pixels = None;
+            rim(out, sh, dir, s, glow);
+            return;
+        }
+        if self.pixels.is_none() {
+            let Some(mut layer) = Pixmap::new(out.width(), out.height()) else {
+                rim(out, sh, dir, s, glow);
+                return;
+            };
+            rim(&mut layer, sh, dir, s, glow);
+            self.pixels = Some(layer.data().chunks_exact(4).enumerate().filter(|(_, p)| p[3] != 0).map(|(i, p)| (i as u32, [p[0], p[1], p[2], p[3]])).collect());
+        }
+        let data = out.data_mut();
+        for &(i, src) in self.pixels.iter().flatten() {
+            let i = i as usize * 4;
+            let inv = 255 - src[3] as u32;
+            for (d, s) in data[i..i + 4].iter_mut().zip(src) {
+                let t = *d as u32 * inv + 128;
+                *d = (s as u32 + ((t + (t >> 8)) >> 8)).min(255) as u8;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cached_rim_looks_like_the_drawn_one() {
+        let sh = Shape { x: 12.0, y: 9.0, w: 150.0, h: 70.0, r: 22.0 };
+        let mut back = Pixmap::new(180, 100).unwrap();
+        for p in back.data_mut().chunks_exact_mut(4) {
+            p.copy_from_slice(&[40, 60, 90, 200]);
+        }
+        let mut straight = back.clone();
+        rim(&mut straight, sh, (-0.7071, -0.7071), 1.0, true);
+        assert!(straight.data() != back.data());
+        let mut cache = RimCache::default();
+        for frame in 0..4 {
+            let mut out = back.clone();
+            cache.draw(&mut out, sh, (-0.7071, -0.7071), 1.0, true);
+            let far = out.data().iter().zip(straight.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(far <= 3, "frame {frame}: {far}");
+            assert_eq!(cache.pixels.is_some(), frame > 0);
+        }
+        // another light, another shape: drawn anew
+        let mut out = back.clone();
+        cache.draw(&mut out, sh, (0.7071, -0.7071), 1.0, true);
+        assert!(cache.pixels.is_none() && out.data() != straight.data());
+    }
 
     #[test]
     fn opaque_tint_makes_an_opaque_body() {

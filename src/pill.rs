@@ -22,6 +22,8 @@ pub const ACCENT: [u8; 3] = [0xF2, 0xF2, 0xF2];
 const GREEN: [u8; 3] = [0x30, 0xD1, 0x58];
 const RED: [u8; 3] = [0xFF, 0x45, 0x3A];
 const ORANGE: [u8; 3] = [0xFF, 0x9F, 0x0A];
+/// the letters on a light pill
+const DARK: [u8; 3] = [22, 22, 28];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Mode {
@@ -92,6 +94,8 @@ pub struct Pill {
     pub opts: Options,
     /// the colour of the equalizer
     accent: [u8; 3],
+    /// the pill is light (it has a colour of its own): the letters are dark
+    dark: bool,
     /// seconds since the start (only counts while the interface ticks): all the "until" times use it
     now: f64,
     shown: Mode,
@@ -142,6 +146,7 @@ impl Pill {
         Pill {
             opts: Options::default(),
             accent: ACCENT,
+            dark: false,
             now: 0.0,
             shown: Mode::Idle,
             swap: 1.0,
@@ -180,6 +185,15 @@ impl Pill {
 
     pub fn set_accent(&mut self, c: [u8; 3]) {
         self.accent = c;
+    }
+
+    /// Dark letters for a light pill. Returns true when that changes the picture.
+    pub fn set_dark(&mut self, dark: bool) -> bool {
+        std::mem::replace(&mut self.dark, dark) != dark
+    }
+
+    pub fn dark(&self) -> bool {
+        self.dark
     }
 
     /// A song (or no song). Cheap to call again with the same data.
@@ -451,7 +465,9 @@ impl Pill {
     fn content(&self, pm: &mut Pixmap, fonts: &mut Fonts, cx: f32, cy: f32, s: f32, z: f32, a: f32, accent: [u8; 3], cover: Option<&Pixmap>) {
         let k = s * z;
         let al = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let white = |v: f32| [255, 255, 255, al(v * a)];
+        // the letters: white, dark on a light pill
+        let paper = if self.dark { DARK } else { [255; 3] };
+        let ink = |v: f32| [paper[0], paper[1], paper[2], al(v * a)];
         let rgb = |c: [u8; 3], v: f32| [c[0], c[1], c[2], al(v * a)];
         // a line of text that is vertically centred on the pill
         let base = |px: f32| cy + 0.38 * px;
@@ -460,7 +476,7 @@ impl Pill {
                 let v = self.text_a * 0.90;
                 if v > 0.01 {
                     let px = 12.5 * k;
-                    fonts.draw_center(pm, &self.idle_string(), cx, base(px), px, white(v), true);
+                    fonts.draw_center(pm, &self.idle_string(), cx, base(px), px, ink(v), true);
                 }
             }
             Mode::Music => {
@@ -469,20 +485,20 @@ impl Pill {
                 // cover (or a note in a pale tile)
                 let (tx, ty, ts) = (left + 7.0 * k, cy - 11.0 * k, 22.0 * k);
                 if let Some(p) = rrect(tx, ty, ts, ts, 7.0 * k) {
-                    fill(pm, &p, white(0.133), None);
+                    fill(pm, &p, ink(0.133), None);
                     match cover {
                         Some(c) => {
                             let sh = Pattern::new(c.as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, a, Transform::from_row(z, 0.0, 0.0, z, tx, ty));
                             fill_shader(pm, &p, sh, None);
                         }
-                        None => icon_note(pm, tx + ts / 2.0, ty + ts / 2.0, 13.0 * k, white(0.40)),
+                        None => icon_note(pm, tx + ts / 2.0, ty + ts / 2.0, 13.0 * k, ink(0.40)),
                     }
                 }
                 // title
                 let px = 11.5 * k;
                 let ta = lerp(0.6, 1.0, self.play_t) * self.pop;
                 let shown = fonts.fit(&self.text, px, true, (cw - 78.6) * k);
-                fonts.draw(pm, &shown, left + 38.0 * k, base(px), px, white(ta), true);
+                fonts.draw(pm, &shown, left + 38.0 * k, base(px), px, ink(ta), true);
                 // equalizer / pause mark live at the same place, one fades into the other
                 let x0 = left + (cw - 32.6) * k;
                 let (bw, gap) = (2.6 * k, 2.4 * k);
@@ -491,7 +507,8 @@ impl Pill {
                     for i in 0..5 {
                         let bh = self.bar(i) * k;
                         if let Some(p) = rrect(x0 + i as f32 * (bw + gap), cy - bh / 2.0, bw, bh, bw / 2.0) {
-                            fill(pm, &p, rgb(accent, 0.95 * wa), None);
+                            let pale = self.dark && 299 * accent[0] as u32 + 587 * accent[1] as u32 + 114 * accent[2] as u32 > 150_000;
+                            fill(pm, &p, rgb(if pale { DARK } else { accent }, 0.95 * wa), None);
                         }
                     }
                 }
@@ -500,7 +517,7 @@ impl Pill {
                     let xc = x0 + 11.3 * k;
                     for dx in [-4.5, 1.5] {
                         if let Some(p) = rrect(xc + dx * k, cy - 5.5 * k, 3.0 * k, 11.0 * k, 1.2 * k) {
-                            fill(pm, &p, white(0.90 * pa), None);
+                            fill(pm, &p, ink(0.90 * pa), None);
                         }
                     }
                 }
@@ -525,7 +542,7 @@ impl Pill {
                 if let Some(p) = pb.finish() {
                     stroke(pm, &p, o, 1.8 * k, true, None);
                 }
-                fonts.draw(pm, &text, x + 23.0 * k, base(px), px, white(1.0), true);
+                fonts.draw(pm, &text, x + 23.0 * k, base(px), px, ink(1.0), true);
             }
             Mode::Charge => {
                 let px = 12.5 * k;
@@ -548,7 +565,7 @@ impl Pill {
                 if let Some(p) = pb.finish() {
                     fill(pm, &p, rgb(if self.low { RED } else { GREEN }, 1.0), None);
                 }
-                fonts.draw(pm, &text, x + 19.0 * k, base(px), px, white(1.0), true);
+                fonts.draw(pm, &text, x + 19.0 * k, base(px), px, ink(1.0), true);
             }
             Mode::Done => {
                 let px = 12.5 * k;
@@ -565,7 +582,7 @@ impl Pill {
                 if let Some(p) = pb.finish() {
                     stroke(pm, &p, rgb(GREEN, 1.0), 2.6 * k, true, None);
                 }
-                fonts.draw(pm, text, x + 21.0 * k, base(px), px, white(1.0), true);
+                fonts.draw(pm, text, x + 21.0 * k, base(px), px, ink(1.0), true);
             }
             Mode::Event => {
                 let px = 12.0 * k;
@@ -589,7 +606,7 @@ impl Pill {
                 if let Some(path) = pb.finish() {
                     stroke(pm, &path, rgb(ORANGE, 1.0), 2.0 * f, true, None);
                 }
-                fonts.draw(pm, &text, x + 23.0 * k, base(px), px, white(1.0), true);
+                fonts.draw(pm, &text, x + 23.0 * k, base(px), px, ink(1.0), true);
             }
             Mode::Vol => {
                 let x = cx - (16.0 + 9.0 + 130.0) / 2.0 * k;
@@ -608,7 +625,7 @@ impl Pill {
                 }
                 pb.close();
                 if let Some(path) = pb.finish() {
-                    fill(pm, &path, white(1.0), None);
+                    fill(pm, &path, ink(1.0), None);
                 }
                 let mut pb = PathBuilder::new();
                 if self.muted {
@@ -623,18 +640,18 @@ impl Pill {
                     pb.quad_to(p(24.05, 12.0).0, p(24.05, 12.0).1, p(18.5, 18.5).0, p(18.5, 18.5).1);
                 }
                 if let Some(path) = pb.finish() {
-                    let col = if self.muted { rgb(RED, 1.0) } else { white(1.0) };
+                    let col = if self.muted { rgb(RED, 1.0) } else { ink(1.0) };
                     stroke(pm, &path, col, 2.0 * f, true, None);
                 }
                 // the bar
                 let (bx, bw, bh) = (x + 25.0 * k, 130.0 * k, 5.0 * k);
                 if let Some(p) = rrect(bx, cy - bh / 2.0, bw, bh, bh / 2.0) {
-                    fill(pm, &p, white(0.20), None);
+                    fill(pm, &p, ink(0.20), None);
                 }
                 let fw = if self.muted { 0.0 } else { bw * self.vol };
                 if fw > 0.5 {
                     if let Some(p) = rrect(bx, cy - bh / 2.0, fw.max(bh), bh, bh / 2.0) {
-                        fill(pm, &p, white(0.96), None);
+                        fill(pm, &p, ink(0.96), None);
                     }
                 }
             }

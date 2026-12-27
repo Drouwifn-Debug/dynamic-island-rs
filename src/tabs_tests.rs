@@ -886,3 +886,123 @@ fn live_pictures_show_through_the_pill_and_open_the_panel() {
     let c = seen(&mut app, pill);
     assert!(c.iter().all(|v| *v < 60), "{c:?}");
 }
+
+#[test]
+fn a_tab_opens_the_moment_the_button_goes_down_also_beside_its_name_and_while_opening() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let pill = (960, 24);
+    run(&mut app, 0.3, pill);
+    click(&mut app, pill);
+    app.backdrop_failed();
+    // the panel is still on its way down: a click on a tab counts already
+    run(&mut app, 0.45, pill);
+    assert_eq!(app.phase(), Phase::Opening);
+    let p = app.tab_point(3);
+    click(&mut app, p);
+    assert_eq!(app.tab(), 3);
+    run(&mut app, 1.0, p);
+    assert_eq!((app.phase(), app.tab()), (Phase::Open, 3));
+    // pressed and not yet let go: the tab is open already
+    let p = app.tab_point(1);
+    app.pointer_down(p.0, p.1);
+    assert_eq!(app.tab(), 1);
+    app.pointer_up(p.0, p.1);
+    assert_eq!(app.tab(), 1);
+    // no dead strip between two names, and a little above and below the bar counts too
+    let (a, b, away) = (app.tab_point(2), app.tab_point(3), app.tab_point(0));
+    for x in a.0..=b.0 {
+        click(&mut app, away);
+        click(&mut app, (x, a.1));
+        assert!(app.tab() == 2 || app.tab() == 3, "x {x}: tab {}", app.tab());
+    }
+    for (i, dy) in [(5, -20), (6, 20)] {
+        let p = app.tab_point(i);
+        click(&mut app, (p.0, p.1 + dy));
+        assert_eq!(app.tab(), i, "dy {dy}");
+    }
+}
+
+#[test]
+fn while_tabs_change_the_old_contents_fade_out_and_a_new_live_picture_waits() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let pill = (960, 24);
+    let pic = flat_live(&app, [30, 200, 30]);
+    app.provide_live(pic);
+    run(&mut app, 0.3, pill);
+    click(&mut app, pill);
+    assert!(app.take_backdrop_request().is_some());
+    let pic = flat_live(&app, [30, 200, 30]);
+    app.provide_live(pic);
+    run(&mut app, 1.5, pill);
+    assert_eq!((app.phase(), app.changing()), (Phase::Open, (false, false)));
+    let spot = (960 - 320, 300);
+
+    let p = app.tab_point(3);
+    click(&mut app, p);
+    assert_eq!(app.changing(), (true, false), "the music leaves, it does not vanish");
+    run(&mut app, 0.05, p);
+    // a picture taken now is kept back: the glass of the whole panel would take the time of several frames
+    let pic = flat_live(&app, [200, 30, 200]);
+    app.provide_live(pic);
+    assert!(app.changing().1);
+    let c = seen(&mut app, spot);
+    assert!(c[1] > c[0].saturating_add(30), "{c:?}");
+    // the change is over: nothing of the old tab is left, the picture is taken
+    run(&mut app, 1.2, p);
+    assert_eq!(app.changing(), (false, false));
+    let c = seen(&mut app, spot);
+    assert!(c[0] > c[1].saturating_add(30) && c[2] > c[1].saturating_add(30), "{c:?}");
+    // with nothing changing a picture is shown at once
+    let pic = flat_live(&app, [30, 30, 210]);
+    app.provide_live(pic);
+    assert!(!app.changing().1);
+}
+
+#[test]
+fn the_closed_pill_can_have_a_colour_of_its_own() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let (pill, away, spot) = ((960, 24), (100, 900), (915, 24));
+    // white and solid, with the clock on it, over something dark
+    app.load_look(|n| match n {
+        "pillOwn" => Some("1".into()),
+        "pillColor" => Some("white".into()),
+        "pillAlpha" => Some("0".into()),
+        "pillIdle" => Some("clock".into()),
+        _ => None,
+    });
+    let pic = flat_live(&app, [10, 10, 10]);
+    app.provide_live(pic);
+    run(&mut app, 1.0, away);
+    let c = seen(&mut app, spot);
+    assert!(c.iter().all(|v| *v > 225), "{c:?}");
+    // the letters are dark on it
+    let frame = app.render();
+    let darkest = (940..980).flat_map(|x| (16..33).map(move |y| (x, y))).map(|(x, y)| frame.bgra[(((y - frame.y) * frame.w as i32 + x - frame.x) * 4 + 1) as usize]).min().unwrap();
+    assert!(darkest < 110, "{darkest}");
+
+    // the open panel keeps the look of the panel, the pill has its own again after it
+    click(&mut app, pill);
+    let _ = app.take_backdrop_request();
+    let pic = flat_live(&app, [10, 10, 10]);
+    app.provide_live(pic);
+    run(&mut app, 1.5, pill);
+    assert_eq!(app.phase(), Phase::Open);
+    let c = seen(&mut app, (960 - 320, 300));
+    assert!(c.iter().all(|v| *v < 90), "{c:?}");
+    app.collapse();
+    run(&mut app, 2.0, away);
+    let c = seen(&mut app, spot);
+    assert!(c.iter().all(|v| *v > 225), "{c:?}");
+
+    // nothing set: it follows the panel, dark over a dark screen
+    app.load_look(|_| None);
+    run(&mut app, 0.8, away);
+    let c = seen(&mut app, spot);
+    assert!(c.iter().all(|v| *v < 90), "{c:?}");
+}
