@@ -7,6 +7,10 @@ for name, what in (("pointer_down", "down"), ("pointer_up", "up")):
     call = f"st.app.{name}(x, y);"
     assert src.count(call) == 1, f"{path}: {call}"
     src = src.replace(call, f'let before = st.app.tab();\n            {call}\n            probe_click("{what}", before, st.app.tab());')
+# PROBE_SLOW: every frame costs 20 ms more, as on a slow computer or a screen that redraws very often
+head = "unsafe fn frame(st: &mut State) {"
+assert src.count(head) == 1, f"{path}: {head}"
+src = src.replace(head, head + '\n    if std::env::var_os("PROBE_SLOW").is_some() {\n        std::thread::sleep(Duration::from_millis(20));\n    }')
 src += '''
 /// Which click this was (the number comes with the input), what it did and how long its message had waited.
 fn probe_click(what: &str, before: usize, after: usize) {

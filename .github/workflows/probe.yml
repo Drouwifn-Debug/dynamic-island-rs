@@ -28,6 +28,8 @@ jobs:
         run: |
           cargo run --release --manifest-path probe/Cargo.toml -- target/release/dynamic-island.exe shots new
           cargo run --release --manifest-path probe/Cargo.toml -- ../before/target/release/dynamic-island.exe shots before
+          cargo run --release --manifest-path probe/Cargo.toml -- target/release/dynamic-island.exe shots new-slow
+          cargo run --release --manifest-path probe/Cargo.toml -- ../before/target/release/dynamic-island.exe shots before-slow
       - name: Send the pictures back
         if: always()
         shell: bash

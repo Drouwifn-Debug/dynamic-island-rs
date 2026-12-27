@@ -313,7 +313,12 @@ fn main() {
         SetCursorPos(40, sh - 100);
         pump(800);
 
-        let mut child = Command::new(&exe).env("LOCALAPPDATA", &home).spawn().expect("start the program");
+        let mut program = Command::new(&exe);
+        program.env("LOCALAPPDATA", &home);
+        if label.ends_with("-slow") {
+            program.env("PROBE_SLOW", "1");
+        }
+        let mut child = program.spawn().expect("start the program");
         let class = w("DynamicIslandRs");
         let mut island: HWND = null_mut();
         for _ in 0..100 {
