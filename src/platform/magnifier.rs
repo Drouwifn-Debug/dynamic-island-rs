@@ -34,6 +34,8 @@ pub static POSTED: AtomicBool = AtomicBool::new(false);
 /// After this long without a change the screen is looked at only now and then (ms).
 const CALM_AFTER: Duration = Duration::from_millis(600);
 const CALM_MS: u32 = 100;
+/// A black picture is asked for again for this long before it is believed (see `LivePic::blank`).
+const BLANK_TRUST: Duration = Duration::from_millis(80);
 
 /// The thread of the magnifier.
 static THREAD: AtomicU32 = AtomicU32::new(0);
@@ -279,18 +281,18 @@ impl Mag {
         if width <= 0 || height <= 0 {
             return None;
         }
+        let rect = RECT { left: x, top: y, right: x + width, bottom: y + height };
+        SINK.with(|s| s.borrow_mut().want = (width as usize, height as usize));
         if self.size != (width, height) {
             let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
             SetWindowPos(self.host, null_mut(), 0, 0, width, height, flags);
             SetWindowPos(self.control, null_mut(), 0, 0, width, height, flags);
             self.size = (width, height);
+            // the first picture after a change of size may be black or of the old one: it is thrown away
+            (api.set_source)(self.control, rect);
+            DwmFlush();
         }
-        SINK.with(|s| {
-            let mut s = s.borrow_mut();
-            s.want = (width as usize, height as usize);
-            s.got = None;
-        });
-        let rect = RECT { left: x, top: y, right: x + width, bottom: y + height };
+        SINK.with(|s| s.borrow_mut().got = None);
         if (api.set_source)(self.control, rect) == 0 {
             return None;
         }
@@ -343,6 +345,8 @@ unsafe fn run(shared: Arc<Shared>, island: HWND, msg: u32) {
     let mut changed_at = Instant::now();
     let mut done_ask = 0;
     let (mut works, mut misses) = (false, 0u32);
+    // the pictures have been black since (and of which area)
+    let (mut black_since, mut black_area, mut blacks) = (None::<Instant>, None, 0u32);
     // how long the first pictures took, for the log
     let (mut timed, mut spent) = (0u32, Duration::ZERO);
     let wake = shared.wake as HANDLE;
@@ -370,50 +374,67 @@ unsafe fn run(shared: Arc<Shared>, island: HWND, msg: u32) {
         }
         if let (Some(area), Some(mag)) = (job.area, mag.as_mut()) {
             let asked = job.ask != done_ask;
-            match mag.grab(&api, area) {
-                Some((width, height, bgra)) => {
-                    if !works {
-                        works = true;
-                        log(&format!("magnifier: live picture {}x{}, monitors: {}", width, height, GetSystemMetrics(SM_CMONITORS)));
-                    }
-                    misses = 0;
-                    if timed < 200 {
-                        timed += 1;
-                        spent += started.elapsed();
-                        if timed == 200 {
-                            log(&format!("magnifier: {:.1} ms a picture", spent.as_secs_f32() * 5.0));
-                        }
-                    }
-                    let changed = last_area != Some(area) || last != bgra;
-                    if changed {
-                        changed_at = Instant::now();
-                        last.clone_from(&bgra);
-                        last_area = Some(area);
-                    }
-                    if changed || asked {
-                        lock(&shared.slot).pic = Some(LivePic { x: area.0, y: area.1, w: width, h: height, bgra });
-                        if !POSTED.swap(true, Ordering::AcqRel) {
-                            PostMessageW(island, msg, 0, 0);
-                        }
-                    }
+            let got = mag.grab(&api, area).map(|(width, height, bgra)| LivePic { x: area.0, y: area.1, w: width, h: height, bgra });
+            if black_area != Some(area) {
+                (black_area, black_since) = (Some(area), None);
+            }
+            let black = got.as_ref().is_some_and(LivePic::blank);
+            if !black {
+                black_since = None;
+            }
+            if black && black_since.get_or_insert_with(Instant::now).elapsed() < BLANK_TRUST {
+                // not believed yet: asked again at the next frame of the screen
+                blacks = blacks.saturating_add(1);
+                if blacks <= 3 {
+                    log(&format!("magnifier: a black picture of {}x{}, asked again", area.2, area.3));
                 }
-                None => {
-                    misses = misses.saturating_add(1);
-                    if misses == 30 {
-                        log("magnifier: no picture");
+                pause = Some(8);
+            } else {
+                match got {
+                    Some(pic) => {
                         if !works {
-                            shared.dead.store(true, Ordering::Release);
+                            works = true;
+                            log(&format!("magnifier: live picture {}x{}, monitors: {}", pic.w, pic.h, GetSystemMetrics(SM_CMONITORS)));
+                        }
+                        misses = 0;
+                        if timed < 200 {
+                            timed += 1;
+                            spent += started.elapsed();
+                            if timed == 200 {
+                                log(&format!("magnifier: {:.1} ms a picture", spent.as_secs_f32() * 5.0));
+                            }
+                        }
+                        let changed = last_area != Some(area) || last != pic.bgra;
+                        if changed {
+                            changed_at = Instant::now();
+                            last.clone_from(&pic.bgra);
+                            last_area = Some(area);
+                        }
+                        if changed || asked {
+                            lock(&shared.slot).pic = Some(pic);
+                            if !POSTED.swap(true, Ordering::AcqRel) {
+                                PostMessageW(island, msg, 0, 0);
+                            }
+                        }
+                    }
+                    None => {
+                        misses = misses.saturating_add(1);
+                        if misses == 30 {
+                            log("magnifier: no picture");
+                            if !works {
+                                shared.dead.store(true, Ordering::Release);
+                            }
                         }
                     }
                 }
+                done_ask = job.ask;
+                lock(&shared.slot).answered = job.ask;
+                shared.answered.notify_all();
+                if shared.dead.load(Ordering::Acquire) {
+                    return;
+                }
+                pause = Some(if changed_at.elapsed() < CALM_AFTER && works { job.pace } else { CALM_MS });
             }
-            done_ask = job.ask;
-            lock(&shared.slot).answered = job.ask;
-            shared.answered.notify_all();
-            if shared.dead.load(Ordering::Acquire) {
-                return;
-            }
-            pause = Some(if changed_at.elapsed() < CALM_AFTER && works { job.pace } else { CALM_MS });
         }
         // wait: for the next frame of the screen, for a while, or until the job changes
         match pause {

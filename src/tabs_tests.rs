@@ -1006,3 +1006,23 @@ fn the_closed_pill_can_have_a_colour_of_its_own() {
     let c = seen(&mut app, spot);
     assert!(c.iter().all(|v| *v < 90), "{c:?}");
 }
+
+#[test]
+fn the_still_grab_stands_in_when_no_live_picture_of_the_panel_comes() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let pill = (960, 24);
+    let pic = flat_live(&app, [220, 30, 30]);
+    app.provide_live(pic);
+    run(&mut app, 0.3, pill);
+    click(&mut app, pill);
+    let req = app.take_backdrop_request().unwrap();
+    // no good picture from the magnifier: the screen is grabbed without it (no alpha in such a grab)
+    let raw: Vec<u8> = [30u8, 200, 30, 0].repeat((req.w * req.h) as usize);
+    app.provide_backdrop(&raw, req.w as usize, req.h as usize);
+    assert_eq!(app.phase(), Phase::Opening);
+    run(&mut app, 1.5, pill);
+    let c = seen(&mut app, (960 - 320, 300));
+    assert!(c[1] > c[0].saturating_add(30) && c[1] > c[2].saturating_add(30), "the glass is made of the grab, not of the pill's picture: {c:?}");
+}

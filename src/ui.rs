@@ -1398,6 +1398,15 @@ impl App {
         if self.phase != Phase::Wait {
             return;
         }
+        // where pictures of the screen keep coming, this one stands in for the next of them: the glass of every frame is
+        // made from the last picture, and that is the one of the pill, too small for the panel
+        if let (true, Some(r)) = (self.live.is_some(), &self.asked) {
+            let pic = LivePic { x: r.x, y: r.y, w, h, bgra: raw_bgra.to_vec() };
+            self.provide_live(pic);
+            if self.phase != Phase::Wait {
+                return;
+            }
+        }
         let hole = self.asked.as_ref().map(|r| (r.hole.0.max(0) as usize, r.hole.1.max(0) as usize, r.hole.2.max(0) as usize, r.hole.3.max(0) as usize));
         self.grab = Some(Grab { raw: raw_bgra.to_vec(), w, h, hole });
         self.build_glass();

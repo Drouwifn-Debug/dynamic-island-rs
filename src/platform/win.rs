@@ -483,7 +483,8 @@ unsafe fn after(st: &mut State) {
             (Some(g), Some(area)) => g.grab_now(area, pace, Duration::from_millis(120)),
             _ => None,
         };
-        if let Some(pic) = grabbed {
+        // (not a black one: should the magnifier hand it out in spite of everything, the screen is grabbed without it)
+        if let Some(pic) = grabbed.filter(|p| !p.blank()) {
             if clean(st, &pic) {
                 st.app.provide_live(pic);
             }
