@@ -42,6 +42,17 @@ impl LivePic {
         (c > a && d > b).then_some((a, b, c, d))
     }
 
+    /// Next to nothing but pure black. The magnifier hands out such pictures now and then, right after it changed its size.
+    /// (A screen can be black as well: whoever asks must not wait for another one for ever.)
+    pub fn blank(&self) -> bool {
+        let (mut black, mut all) = (0usize, 0usize);
+        for p in self.bgra.chunks_exact(4).step_by(7) {
+            black += (p[0] == 0 && p[1] == 0 && p[2] == 0) as usize;
+            all += 1;
+        }
+        black * 20 >= all * 19
+    }
+
     /// Does the picture have the whole shape (a few pixels at its edge do not matter: the glass repeats the last ones).
     pub fn covers(&self, a: &Area) -> bool {
         const SLACK: f32 = 8.0;
@@ -334,6 +345,21 @@ mod tests {
             let far = rgb(&g, 90, 170);
             assert!(far[0] > 180, "{refract} {far:?}");
         }
+    }
+
+    #[test]
+    fn a_black_picture_is_told_apart() {
+        let pic = |bgra: Vec<u8>| LivePic { x: 0, y: 0, w: 100, h: 60, bgra };
+        assert!(pic(vec![0; 100 * 60 * 4]).blank());
+        // nothing but the alpha byte: black as well
+        assert!(pic([0u8, 0, 0, 255].repeat(100 * 60)).blank());
+        assert!(!pic([12u8, 12, 12, 255].repeat(100 * 60)).blank(), "a dark screen is not black");
+        // a corner of the old, smaller picture and black around it
+        let mut part = [0u8, 0, 0, 255].repeat(100 * 60);
+        part[..100 * 4 * 2].fill(200);
+        assert!(pic(part.clone()).blank());
+        part[..100 * 4 * 10].fill(200);
+        assert!(!pic(part).blank());
     }
 
     #[test]

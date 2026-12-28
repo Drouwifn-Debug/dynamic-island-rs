@@ -12,24 +12,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build this version and the one before (0.1.17), both logging their clicks
-        shell: bash
-        run: |
-          git worktree add ../before 5f99339
-          python probe/instrument.py src/platform/win.rs
-          python probe/instrument.py ../before/src/platform/win.rs
-          cargo build --release
-          cargo build --release --manifest-path ../before/Cargo.toml
-      - name: Click through the tabs of both
-        shell: bash
-        run: |
-          cargo run --release --manifest-path probe/Cargo.toml -- target/release/dynamic-island.exe shots new
-          cargo run --release --manifest-path probe/Cargo.toml -- ../before/target/release/dynamic-island.exe shots before
-          cargo run --release --manifest-path probe/Cargo.toml -- target/release/dynamic-island.exe shots new-slow
-          cargo run --release --manifest-path probe/Cargo.toml -- ../before/target/release/dynamic-island.exe shots before-slow
+      - name: Build the program
+        run: cargo build --release
+      - name: Use the shelf like a person does
+        run: cargo run --release --manifest-path probe/Cargo.toml -- target/release/dynamic-island.exe shots
       - name: Send the pictures back
         if: always()
         shell: bash

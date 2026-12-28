@@ -1,29 +1,34 @@
-//! Clicks through the tabs of a built program like a hurried person, with real mouse input (SendInput): slowly over a still
-//! background, in quick succession over a moving one, and while the panel is still opening. The program is instrumented
-//! (instrument.py) to log every press and release it handles: the number of the click (carried with the input), the tab
-//! before and after, and how long the message had waited. The summary says which clicks did not switch the tab.
-//!
-//! probe <program.exe> <out dir> <label>
-use std::collections::HashMap;
+//! Runs the built program over a busy background and uses the tab "Полка" like a person does: drags files onto the island
+//! and away from it with real OLE drag and drop, clicks a tile, takes a screenshot, and opens the panel many times while
+//! looking for a black background.
+use std::ffi::c_void;
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use dynamic_island::text::Fonts;
+use dynamic_island::shelfview::{ScreenAct, ShelfView};
+use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::*;
+use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Ole::*;
+use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-static OFFSET: AtomicI32 = AtomicI32::new(0);
 static BG: AtomicIsize = AtomicIsize::new(0);
+static OFFSET: AtomicI32 = AtomicI32::new(0);
+/// what was dropped on the background of the probe (files dragged away from the island)
+static GOT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// The height on the screen at which the names of the tabs are clicked.
-const TAB_Y: i32 = 40;
+const IID_DATA_OBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
+const IID_SHELL_ITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
 
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -47,9 +52,8 @@ unsafe fn fill(dc: HDC, x: i32, y: i32, wd: i32, ht: i32, color: u32) {
     DeleteObject(brush as _);
 }
 
-/// Vivid stripes, a black band under the pill and a white "document": all of it slides with `off`.
+/// Vivid stripes, a black band under the pill and a white "document".
 unsafe fn draw(dc: HDC, width: i32, height: i32, off: i32) {
-    // COLORREF is 0x00BBGGRR
     const C: [u32; 6] = [0x001E1EE6, 0x00009BFF, 0x0000DCF0, 0x0032B43C, 0x00E67828, 0x00B43CAA];
     let wd = 70;
     let mut x = -(off.rem_euclid(wd * 6));
@@ -72,8 +76,8 @@ unsafe fn draw(dc: HDC, width: i32, height: i32, off: i32) {
 
 unsafe extern "system" fn bg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        // a click that misses the island must not bring the background over it
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        // a click beside the island must not bring the background over it
+        WM_MOUSEACTIVATE if hwnd as isize == BG.load(Ordering::Relaxed) => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -101,42 +105,32 @@ unsafe fn repaint() {
     UpdateWindow(h);
 }
 
-unsafe fn messages() {
-    let mut m: MSG = std::mem::zeroed();
-    while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
-        TranslateMessage(&m);
-        DispatchMessageW(&m);
-    }
-}
-
 unsafe fn pump(ms: u64) {
     let t = Instant::now();
     loop {
-        messages();
+        let mut m: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
         if t.elapsed() >= Duration::from_millis(ms) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-/// The background slides, one step per frame of the screen.
-unsafe fn slide(ms: u64) {
-    let t = Instant::now();
-    while t.elapsed() < Duration::from_millis(ms) {
-        OFFSET.fetch_add(3, Ordering::Relaxed);
-        repaint();
-        messages();
-        DwmFlush();
-    }
-}
-
-unsafe fn wait(ms: u64, moving: bool) {
-    if moving {
-        slide(ms)
-    } else {
-        pump(ms)
-    }
+unsafe fn window(class: &str, ex: u32, r: (i32, i32, i32, i32)) -> HWND {
+    let cls = w(class);
+    let mut wc: WNDCLASSEXW = std::mem::zeroed();
+    wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+    wc.lpfnWndProc = Some(bg_proc);
+    wc.hInstance = GetModuleHandleW(null());
+    wc.lpszClassName = cls.as_ptr();
+    RegisterClassExW(&wc);
+    let h = CreateWindowExW(ex, cls.as_ptr(), w(class).as_ptr(), WS_POPUP, r.0, r.1, r.2, r.3, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    h
 }
 
 // ------------------------------------------------------------- pictures of the screen
@@ -158,7 +152,7 @@ unsafe fn grab(r: Area) -> Vec<u8> {
     bi.bmiHeader.biHeight = -r.h;
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
-    let mut bits: *mut std::ffi::c_void = null_mut();
+    let mut bits: *mut c_void = null_mut();
     let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
     let old = SelectObject(mem, bmp as _);
     BitBlt(mem, 0, 0, r.w, r.h, screen, r.x, r.y, SRCCOPY | CAPTUREBLT);
@@ -183,142 +177,229 @@ unsafe fn shot(dir: &str, name: &str, r: Area) {
     save(dir, name, r, &v);
 }
 
-// ------------------------------------------------------------- the hand
-
-/// A press or a release of the left button as the system reports a person's; `id` comes with the message.
-unsafe fn button(flags: u32, id: usize) {
-    let mut i: INPUT = std::mem::zeroed();
-    i.r#type = INPUT_MOUSE;
-    i.Anonymous.mi = MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: id };
-    assert!(SendInput(1, &i, std::mem::size_of::<INPUT>() as i32) == 1, "the input was refused");
-}
-
-/// The clicks made: number, part of the test, the tab aimed at.
-#[derive(Default)]
-struct Hand {
-    clicks: Vec<(usize, &'static str, usize)>,
-}
-
-impl Hand {
-    fn count(&mut self, part: &'static str, tab: usize) -> usize {
-        let id = self.clicks.len() + 1;
-        self.clicks.push((id, part, tab));
-        id
+/// (mean brightness, share of nearly black pixels in percent)
+fn darkness(v: &[u8]) -> (f32, f32) {
+    let mut sum = 0u64;
+    let mut dark = 0u64;
+    for p in v.chunks_exact(4) {
+        sum += p[0] as u64 + p[1] as u64 + p[2] as u64;
+        dark += (p[0] < 30 && p[1] < 30 && p[2] < 30) as u64;
     }
-
-    /// Goes to the tab, presses, lets go 40 ms later; `rest` ms pass before whatever comes next.
-    unsafe fn click(&mut self, part: &'static str, tab: usize, x: i32, moving: bool, rest: u64) {
-        let id = self.count(part, tab);
-        SetCursorPos(x, TAB_Y);
-        wait(15, moving);
-        button(MOUSEEVENTF_LEFTDOWN, id);
-        wait(40, moving);
-        button(MOUSEEVENTF_LEFTUP, id);
-        wait(rest, moving);
-    }
+    let n = (v.len() / 4).max(1) as f32;
+    (sum as f32 / (n * 3.0), dark as f32 / n * 100.0)
 }
 
-// ------------------------------------------------------------- what the program made of it
-
-#[derive(Default, Clone, Copy)]
-struct Seen {
-    after_press: Option<usize>,
-    after_release: Option<usize>,
-    waited: u32,
+unsafe fn cpu_ms(process: HANDLE) -> f64 {
+    let (mut c, mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+    GetProcessTimes(process, &mut c, &mut e, &mut k, &mut u);
+    let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
+    t(k) + t(u)
 }
 
-/// Reads the lines "probe down #7: tab 3 -> 8, waited 4 ms" of the program's log.
-fn seen(log: &str) -> HashMap<usize, Seen> {
-    let mut out: HashMap<usize, Seen> = HashMap::new();
-    for line in log.lines() {
-        let Some(at) = line.find("probe ") else { continue };
-        let rest = &line[at + 6..];
-        let number = |from: &str, end: char| -> Option<usize> { rest.split_once(from)?.1.split(end).next()?.trim().parse().ok() };
-        let (Some(id), Some(after), Some(waited)) = (number("#", ':'), number("-> ", ','), number("waited ", ' ')) else { continue };
-        let s = out.entry(id).or_default();
-        if rest.starts_with("down") {
-            s.after_press = Some(after);
-        } else {
-            s.after_release = Some(after);
+// ------------------------------------------------------------- the hand (real input)
+
+unsafe fn input(flags: u32, x: i32, y: i32) {
+    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: x * 65535 / (sw - 1), dy: y * 65535 / (sh - 1), mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+    SendInput(1, &i, std::mem::size_of::<INPUT>() as i32);
+}
+
+unsafe fn mouse_to(x: i32, y: i32) {
+    input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, x, y);
+}
+
+unsafe fn button(down: bool) {
+    let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }, time: 0, dwExtraInfo: 0 } } };
+    SendInput(1, &i, std::mem::size_of::<INPUT>() as i32);
+}
+
+/// A click the way a person makes it.
+unsafe fn click(x: i32, y: i32) {
+    mouse_to(x, y);
+    pump(120);
+    button(true);
+    pump(80);
+    button(false);
+    pump(200);
+}
+
+unsafe fn hotkey(island: HWND) {
+    PostMessageW(island, WM_HOTKEY, 1, 0);
+}
+
+// ------------------------------------------------------------- drag and drop
+
+unsafe fn release(obj: *mut c_void) {
+    let table = *(obj as *const *const [usize; 3]);
+    let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute((*table)[2]);
+    f(obj);
+}
+
+#[repr(C)]
+struct ItemTable {
+    unknown: [usize; 3],
+    bind: unsafe extern "system" fn(*mut c_void, *mut c_void, *const GUID, *const GUID, *mut *mut c_void) -> HRESULT,
+}
+
+/// The data object the Explorer would drag for this file.
+unsafe fn data_of(path: &str) -> *mut c_void {
+    let mut item: *mut c_void = null_mut();
+    let hr = SHCreateItemFromParsingName(w(path).as_ptr(), null_mut(), &IID_SHELL_ITEM, &mut item);
+    assert!(hr >= 0, "no shell item for {path}: {hr:#x}");
+    let table = &**(item as *const *const ItemTable);
+    let mut data: *mut c_void = null_mut();
+    let hr = (table.bind)(item, null_mut(), &BHID_DataObject, &IID_DATA_OBJECT, &mut data);
+    assert!(hr >= 0, "no data object: {hr:#x}");
+    release(item);
+    data
+}
+
+/// Drags the file from the source window to `to`; `mid` runs while the button is still down over the target.
+unsafe fn drag_in(src: HWND, from: (i32, i32), to: (i32, i32), path: &str, mid: impl FnOnce() + Send + 'static) -> (HRESULT, u32) {
+    let data = data_of(path);
+    mouse_to(from.0, from.1);
+    pump(150);
+    button(true);
+    pump(200);
+    let hand = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        for i in 1..=20 {
+            mouse_to(from.0 + (to.0 - from.0) * i / 20, from.1 + (to.1 - from.1) * i / 20);
+            std::thread::sleep(Duration::from_millis(25));
         }
-        s.waited = s.waited.max(waited as u32);
-    }
-    out
+        std::thread::sleep(Duration::from_millis(500));
+        mouse_to(to.0 + 1, to.1);
+        std::thread::sleep(Duration::from_millis(200));
+        mid();
+        button(false);
+    });
+    let mut effect = 0u32;
+    let hr = SHDoDragDrop(src, data, null_mut(), DROPEFFECT_COPY | DROPEFFECT_LINK | DROPEFFECT_MOVE, &mut effect);
+    let _ = hand.join();
+    release(data);
+    pump(300);
+    (hr, effect)
 }
 
-fn summary(report: &mut String, hand: &Hand, log: &str) {
-    let seen = seen(log);
-    for part in ["calm", "quick", "opening", "film"] {
-        let clicks: Vec<_> = hand.clicks.iter().filter(|c| c.1 == part).collect();
-        let (mut at_press, mut by_release, mut waits, mut missed) = (0, 0, Vec::new(), Vec::new());
-        for &&(id, _, tab) in &clicks {
-            let s = seen.get(&id).copied().unwrap_or_default();
-            waits.push(s.waited);
-            if s.after_press == Some(tab) {
-                at_press += 1;
-            }
-            if s.after_release == Some(tab) || (s.after_release.is_none() && s.after_press == Some(tab)) {
-                by_release += 1;
-            } else {
-                let why = match (s.after_press, s.after_release) {
-                    (None, None) => "never reached the program".to_string(),
-                    (p, r) => format!("after press {p:?}, after release {r:?}"),
-                };
-                missed.push(format!("#{id} to tab {tab}: {why}"));
-            }
+#[repr(C)]
+struct TargetTable {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    drag_enter: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, POINTL, *mut u32) -> HRESULT,
+    drag_over: unsafe extern "system" fn(*mut c_void, u32, POINTL, *mut u32) -> HRESULT,
+    drag_leave: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    drop: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, POINTL, *mut u32) -> HRESULT,
+}
+
+#[repr(C)]
+struct DataTable {
+    unknown: [usize; 3],
+    get_data: unsafe extern "system" fn(*mut c_void, *const FORMATETC, *mut STGMEDIUM) -> HRESULT,
+}
+
+#[repr(C)]
+struct Target {
+    table: *const TargetTable,
+}
+
+unsafe extern "system" fn qi(this: *mut c_void, _iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    *out = this;
+    0
+}
+unsafe extern "system" fn add_ref(_this: *mut c_void) -> u32 {
+    2
+}
+unsafe extern "system" fn rel(_this: *mut c_void) -> u32 {
+    1
+}
+unsafe extern "system" fn enter(_t: *mut c_void, _d: *mut c_void, _k: u32, _p: POINTL, e: *mut u32) -> HRESULT {
+    *e &= DROPEFFECT_COPY;
+    0
+}
+unsafe extern "system" fn over(_t: *mut c_void, _k: u32, _p: POINTL, e: *mut u32) -> HRESULT {
+    *e &= DROPEFFECT_COPY;
+    0
+}
+unsafe extern "system" fn leave(_t: *mut c_void) -> HRESULT {
+    0
+}
+unsafe extern "system" fn dropped(_t: *mut c_void, data: *mut c_void, _k: u32, _p: POINTL, e: *mut u32) -> HRESULT {
+    let f = FORMATETC { cfFormat: CF_HDROP, ptd: null_mut(), dwAspect: DVASPECT_CONTENT, lindex: -1, tymed: TYMED_HGLOBAL as u32 };
+    let mut m: STGMEDIUM = std::mem::zeroed();
+    let table = &**(data as *const *const DataTable);
+    if (table.get_data)(data, &f, &mut m) >= 0 {
+        let list = m.u.hGlobal as HDROP;
+        for i in 0..DragQueryFileW(list, u32::MAX, null_mut(), 0) {
+            let mut buf = vec![0u16; 1024];
+            let n = DragQueryFileW(list, i, buf.as_mut_ptr(), buf.len() as u32) as usize;
+            GOT.lock().unwrap().push(String::from_utf16_lossy(&buf[..n]));
         }
-        waits.sort_unstable();
-        say!(
-            report,
-            "{part}: {} clicks, switched {by_release} (at the press {at_press}), waited median {} ms, worst {} ms",
-            clicks.len(),
-            waits.get(waits.len() / 2).copied().unwrap_or(0),
-            waits.last().copied().unwrap_or(0)
-        );
-        for m in missed {
-            say!(report, "  missed {m}");
-        }
+        ReleaseStgMedium(&mut m);
     }
+    *e &= DROPEFFECT_COPY;
+    0
+}
+static TARGET: TargetTable = TargetTable { query_interface: qi, add_ref, release: rel, drag_enter: enter, drag_over: over, drag_leave: leave, drop: dropped };
+
+// ------------------------------------------------------------- the run
+
+fn files() -> (String, String, String, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join("probe-files");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut p = tiny_skia::Pixmap::new(320, 200).unwrap();
+    for (i, d) in p.data_mut().chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i % 320, i / 320);
+        let sun = (x as i32 - 230).pow(2) + (y as i32 - 70).pow(2) < 40 * 40;
+        let c = if sun { [255, 214, 80] } else if y > 140 { [30, 80, 70] } else { [(70 + y) as u8, 110, (230 - y) as u8] };
+        d.copy_from_slice(&[c[0], c[1], c[2], 255]);
+    }
+    let png = dir.join("закат над морем.png");
+    p.save_png(&png).unwrap();
+    let bat = dir.join("open-me.bat");
+    std::fs::write(&bat, "@echo off\r\necho ok> \"%~dp0opened.txt\"\r\n").unwrap();
+    let folder = dir.join("Проект «островок»");
+    std::fs::create_dir_all(&folder).unwrap();
+    let s = |p: &std::path::Path| p.to_str().unwrap().to_string();
+    (s(&png), s(&bat), s(&folder), dir)
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let (exe, dir, label) = (args[1].clone(), args[2].clone(), args[3].clone());
-    let out = format!("{dir}/{label}");
-    std::fs::create_dir_all(&out).unwrap();
-    // settings and a log of its own for each build
-    let home = std::env::temp_dir().join(format!("probe-{label}"));
+    let (exe, dir) = (args[1].clone(), args[2].clone());
+    std::fs::create_dir_all(&dir).unwrap();
+    // settings, a log and screenshots of its own
+    let home = std::env::temp_dir().join("probe-home");
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("DynamicIslandRs")).unwrap();
-    let mut report = String::new();
-    let mut hand = Hand::default();
+    let data = home.join("DynamicIslandRs").to_str().unwrap().to_string();
+    let mut log = String::new();
+    let (png, bat, folder, files_dir) = files();
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        OleInitialize(null());
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        say!(report, "{label}: screen {sw}x{sh}, dpi {}", GetDpiForSystem());
+        say!(log, "screen {sw}x{sh}, dpi {}", GetDpiForSystem());
 
-        let cls = w("probeBg");
-        let mut wc: WNDCLASSEXW = std::mem::zeroed();
-        wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
-        wc.lpfnWndProc = Some(bg_proc);
-        wc.hInstance = GetModuleHandleW(null());
-        wc.lpszClassName = cls.as_ptr();
-        RegisterClassExW(&wc);
         // not the whole screen: that would look like a full screen game, and the island would hide
-        let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let bg = CreateWindowExW(style, cls.as_ptr(), w("probe").as_ptr(), WS_POPUP, 0, 0, sw, sh - 60, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        let bg = window("probeBg", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, (0, 0, sw, sh - 60));
         BG.store(bg as isize, Ordering::Relaxed);
-        ShowWindow(bg, SW_SHOWNOACTIVATE);
         repaint();
-        SetCursorPos(40, sh - 100);
+        let target = Box::leak(Box::new(Target { table: &TARGET }));
+        let hr = RegisterDragDrop(bg, target as *mut Target as *mut c_void);
+        say!(log, "probe drop target: {hr:#x}");
+        // files are dragged from a little window in the corner
+        let src = window("probeSrc", WS_EX_TOPMOST | WS_EX_TOOLWINDOW, (20, sh - 130, 90, 50));
+        repaint();
         pump(800);
 
-        let mut program = Command::new(&exe);
-        program.env("LOCALAPPDATA", &home);
-        if label.ends_with("-slow") {
-            program.env("PROBE_SLOW", "1");
-        }
-        let mut child = program.spawn().expect("start the program");
+        let view = Area { x: (sw / 2 - 400).max(0), y: 0, w: 800.min(sw), h: 560.min(sh) };
+        let from = (60, sh - 105);
+        let away = (60, sh - 200);
+
+        let mut child = Command::new(&exe).env("LOCALAPPDATA", &home).spawn().expect("start the program");
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, child.id());
         let class = w("DynamicIslandRs");
         let mut island: HWND = null_mut();
         for _ in 0..100 {
@@ -330,86 +411,166 @@ fn main() {
         }
         assert!(!island.is_null(), "the island did not appear");
         pump(3000);
+        shot(&dir, "01-pill", view);
 
-        // the tab places are computed the way the program computes them
-        let mut fonts = Fonts::system().expect("fonts");
-        let names = ["Музыка", "Дела", "Погода", "Система", "Звук", "Буфер", "Сайты", "Полка", "Вид", "Ещё"];
-        let widths: Vec<f32> = names.iter().map(|t| fonts.measure(t, 11.5, true)).collect();
-        let total: f32 = widths.iter().map(|v| v + 20.0).sum();
-        let mut x = (660.0 - total) / 2.0;
-        let left = sw as f32 / 2.0 - 330.0;
-        let tabs: Vec<i32> = widths
-            .iter()
-            .map(|v| {
-                let c = x + (v + 18.0) / 2.0;
-                x += v + 20.0;
-                (left + c) as i32
-            })
-            .collect();
-        let view = Area { x: (sw / 2 - 340).max(0), y: 0, w: 680.min(sw), h: 480.min(sh) };
-        let hotkey = || {
-            PostMessageW(island, WM_HOTKEY, 1, 0);
-        };
+        // the places on the shelf (the panel is 660 wide in the middle, the tab starts 26 from its left, 72 from the top)
+        let origin = (sw / 2 - 330 + 26, 72);
+        let at = |p: (f32, f32)| (origin.0 + p.0 as i32, origin.1 + p.1 as i32);
+        let tile = |i: i32| at((64.0 + 112.0 * (i % 5) as f32, 204.0 + 104.0 * (i / 5) as f32));
 
-        hotkey();
+        // 1. a picture onto the closed pill
+        let (d, v) = (dir.clone(), view);
+        let r = drag_in(src, from, (sw / 2, 28), &png, move || shot(&d, "02-drag-over-pill", v));
+        say!(log, "drop on the pill: {:#x}, effect {}", r.0, r.1);
+        mouse_to(away.0, away.1);
+        pump(350);
+        shot(&dir, "03-pill-says", view);
+        pump(2500);
+
+        // 2. a file onto the open panel (another tab): the shelf must show
+        hotkey(island);
+        pump(1300);
+        let (d, v) = (dir.clone(), view);
+        let r = drag_in(src, from, (sw / 2, 330), &bat, move || shot(&d, "04-drag-over-panel", v));
+        say!(log, "drop on the panel: {:#x}, effect {}", r.0, r.1);
         pump(1500);
-        shot(&out, "0-open", view);
+        shot(&dir, "05-shelf-after-drop", view);
 
-        // 1. one click at a time, nothing moving behind
-        for t in [7, 3, 8, 0, 4, 1, 6, 2, 9, 5] {
-            hand.click("calm", t, tabs[t], false, 450);
+        // 3. a folder onto the shelf: the zone lights up
+        hotkey(island);
+        pump(1100);
+        hotkey(island);
+        pump(1300);
+        let (d, v) = (dir.clone(), view);
+        let r = drag_in(src, from, at(ShelfView::zone_point()), &folder, move || shot(&d, "06-drag-over-zone", v));
+        say!(log, "drop of a folder: {:#x}, effect {}", r.0, r.1);
+        pump(1800);
+        shot(&dir, "07-three-tiles", view);
+        say!(log, "shelf.txt:\n{}", std::fs::read_to_string(format!("{data}\\shelf.txt")).unwrap_or_else(|e| format!("({e})")));
+
+        // 4. a click opens the file (the order: folder, bat, picture)
+        let p = tile(1);
+        click(p.0, p.1);
+        pump(2500);
+        say!(log, "the clicked file was opened: {}", files_dir.join("opened.txt").exists());
+        shot(&dir, "08-after-open", view);
+
+        // 5. a tile is dragged away to another program
+        mouse_to(away.0, away.1);
+        pump(400);
+        hotkey(island);
+        pump(1500);
+        let p = tile(2);
+        mouse_to(p.0, p.1);
+        pump(300);
+        shot(&dir, "09-hover-tile", view);
+        button(true);
+        pump(200);
+        for i in 1..=4 {
+            mouse_to(p.0 + 8 * i, p.1);
+            pump(60);
         }
-        pump(600);
-        shot(&out, "1-calm-end", view);
-
-        // 2. one after another, about eight a second, the background moving: the program draws all the time
-        slide(500);
-        for t in [3, 0, 8, 1, 9, 2, 7, 4, 6, 5, 0, 9, 1, 8, 2, 7, 3, 6, 4, 5, 8, 3, 9, 0, 7, 1, 6, 2, 5, 4] {
-            hand.click("quick", t, tabs[t], true, 70);
-        }
-        slide(1500);
-        shot(&out, "2-quick-end", view);
-
-        // 3. a click while the panel is still opening
-        for (t, after) in [(3, 150), (5, 150), (2, 250), (6, 250), (1, 350), (7, 350)] {
-            // closed with the pointer on it (away from it, it would close by itself), then left and opened again
-            hotkey();
-            SetCursorPos(40, sh - 100);
-            slide(900);
-            hotkey();
-            slide(after);
-            hand.click("opening", t, tabs[t], true, 600);
-        }
-        shot(&out, "3-opening-end", view);
-
-        // 4. what a change of tabs looks like: photographs from the press on
-        hand.click("film", 0, tabs[0], true, 900);
-        SetCursorPos(tabs[7], TAB_Y);
-        slide(100);
-        let id = hand.count("film", 7);
-        let mut frames = Vec::new();
-        let t = Instant::now();
-        button(MOUSEEVENTF_LEFTDOWN, id);
-        for k in 0..12 {
-            frames.push((t.elapsed().as_millis(), grab(view)));
-            slide(16);
-            if k == 1 {
-                button(MOUSEEVENTF_LEFTUP, id);
+        let goal = (sw - 90, sh - 150);
+        for i in 1..=16 {
+            mouse_to(p.0 + 32 + (goal.0 - p.0 - 32) * i / 16, p.1 + (goal.1 - p.1) * i / 16);
+            pump(40);
+            if i == 9 {
+                shot(&dir, "10-drag-out", Area { x: 0, y: 0, w: sw, h: sh });
             }
         }
-        for (k, (ms, v)) in frames.iter().enumerate() {
-            save(&out, &format!("4-film-{k:02}-{ms}ms"), view, v);
+        pump(400);
+        button(false);
+        pump(1200);
+        say!(log, "dragged out and received: {:?}", GOT.lock().unwrap());
+        say!(log, "the picture is still where it was: {}", std::path::Path::new(&png).exists());
+        shot(&dir, "11-after-drag-out", view);
+
+        // 6. the screenshot button
+        hotkey(island);
+        pump(1500);
+        let p = at(ShelfView::screen_point(ScreenAct::Shot));
+        click(p.0, p.1);
+        pump(250);
+        mouse_to(away.0, away.1);
+        pump(1500);
+        shot(&dir, "12-after-screenshot", view);
+        pump(1500);
+        say!(log, "picture on the clipboard: {}", IsClipboardFormatAvailable(8) != 0);
+        let shots: Vec<_> = std::fs::read_dir(format!("{data}\\Screenshots")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        say!(log, "screenshot files: {shots:?}");
+        if let Some(f) = shots.first() {
+            std::fs::copy(f, format!("{dir}/13-saved-screenshot.png")).unwrap();
         }
+        hotkey(island);
+        pump(1800);
+        shot(&dir, "14-shelf-with-screenshot", view);
+        say!(log, "cpu, shelf open and still: {:.0}% of one core", {
+            let (c0, t0) = (cpu_ms(process), Instant::now());
+            pump(3000);
+            (cpu_ms(process) - c0) / (t0.elapsed().as_secs_f64() * 1000.0) * 100.0
+        });
+
+        // 7. a tile is removed, then everything
+        let p = tile(1);
+        mouse_to(p.0, p.1);
+        pump(400);
+        click(p.0 + 39, p.1 - 36);
+        pump(700);
+        shot(&dir, "15-one-removed", view);
+        click(at((571.0, 125.0)).0, at((571.0, 125.0)).1);
+        pump(900);
+        shot(&dir, "16-cleared", view);
+        say!(log, "shelf.txt after clearing: {:?}", std::fs::read_to_string(format!("{data}\\shelf.txt")));
+        hotkey(island);
+        pump(1200);
+
+        // 8. opening and closing many times over a still screen (and sometimes a moved one): never a black background
+        mouse_to(away.0, away.1);
         pump(1000);
+        let panel = Area { x: sw / 2 - 300, y: 80, w: 600, h: 430 };
+        let waits = [40u64, 90, 160, 320, 700];
+        let mut worst = (255.0f32, 0.0f32);
+        let mut frames = 0;
+        for round in 0..30u64 {
+            if round % 7 == 3 {
+                OFFSET.fetch_add(37, Ordering::Relaxed);
+                repaint();
+                pump(300);
+            }
+            hotkey(island);
+            let t = Instant::now();
+            for (k, at) in waits.iter().enumerate() {
+                pump(at.saturating_sub(t.elapsed().as_millis() as u64));
+                let v = grab(panel);
+                let (mean, dark) = darkness(&v);
+                // the first grabs come while the panel is still growing: the background shows around it
+                frames += 1;
+                if mean < worst.0 {
+                    worst.0 = mean;
+                }
+                if dark > worst.1 {
+                    worst.1 = dark;
+                }
+                if dark > 40.0 {
+                    say!(log, "round {round}, {} ms: mean {mean:.0}, {dark:.0}% black", waits[k]);
+                    save(&dir, &format!("20-dark-{round}-{}", waits[k]), panel, &v);
+                }
+            }
+            if round == 0 {
+                shot(&dir, "17-open-again", view);
+            }
+            hotkey(island);
+            pump(if round % 3 == 0 { 1600 } else { 500 });
+        }
+        say!(log, "{frames} pictures of the opening panel: darkest mean {:.0}, most black pixels {:.0}%", worst.0, worst.1);
 
         let gone = child.try_wait().expect("wait");
-        say!(report, "the program {}", match gone { Some(s) => format!("ended by itself: {s}"), None => "was still running at the end".into() });
+        say!(log, "the program {}", match gone { Some(s) => format!("ended by itself: {s}"), None => "was still running at the end".into() });
         let _ = child.kill();
         let _ = child.wait();
+        CloseHandle(process);
     }
-    let own = home.join("DynamicIslandRs").join("log.txt");
-    let own = std::fs::read_to_string(own).unwrap_or_else(|e| format!("no log: {e}"));
-    summary(&mut report, &hand, &own);
-    say!(report, "---- log.txt of the program ----\n{own}");
-    std::fs::write(format!("{out}/report.txt"), report).unwrap();
+    let own = std::fs::read_to_string(format!("{data}\\log.txt")).unwrap_or_else(|e| format!("no log: {e}"));
+    say!(log, "---- log.txt of the program ----\n{own}");
+    std::fs::write(format!("{dir}/report.txt"), log).unwrap();
 }

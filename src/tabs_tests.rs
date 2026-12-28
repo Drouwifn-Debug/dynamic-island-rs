@@ -1006,3 +1006,165 @@ fn the_closed_pill_can_have_a_colour_of_its_own() {
     let c = seen(&mut app, spot);
     assert!(c.iter().all(|v| *v < 90), "{c:?}");
 }
+
+#[test]
+fn the_still_grab_stands_in_when_no_live_picture_of_the_panel_comes() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let pill = (960, 24);
+    let pic = flat_live(&app, [220, 30, 30]);
+    app.provide_live(pic);
+    run(&mut app, 0.3, pill);
+    click(&mut app, pill);
+    let req = app.take_backdrop_request().unwrap();
+    // no good picture from the magnifier: the screen is grabbed without it (no alpha in such a grab)
+    let raw: Vec<u8> = [30u8, 200, 30, 0].repeat((req.w * req.h) as usize);
+    app.provide_backdrop(&raw, req.w as usize, req.h as usize);
+    assert_eq!(app.phase(), Phase::Opening);
+    run(&mut app, 1.5, pill);
+    let c = seen(&mut app, (960 - 320, 300));
+    assert!(c[1] > c[0].saturating_add(30) && c[1] > c[2].saturating_add(30), "the glass is made of the grab, not of the pill's picture: {c:?}");
+}
+
+/// Real files for the shelf (it only takes files that are there).
+fn shelf_files(name: &str, n: usize) -> (std::path::PathBuf, Vec<String>) {
+    let d = std::env::temp_dir().join(format!("di-ui-shelf-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let v = (0..n)
+        .map(|i| {
+            let p = d.join(format!("отчёт {i}.txt"));
+            std::fs::write(&p, "x").unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    (d, v)
+}
+
+#[test]
+fn files_dropped_on_the_closed_island_wait_on_the_shelf() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let (pill, away) = ((960, 24), (100, 900));
+    let (d, files) = shelf_files("closed", 3);
+    run(&mut app, 0.6, away);
+    let rest = app.render().w;
+    // over the pill: it swells as under the pointer
+    app.drag_over(pill.0, pill.1);
+    run(&mut app, 0.6, away);
+    assert!(app.render().w > rest, "{rest} -> {}", app.render().w);
+    app.drag_leave();
+    run(&mut app, 0.8, away);
+    assert_eq!(app.render().w, rest);
+
+    app.drag_over(pill.0, pill.1);
+    app.drop_files(&files);
+    assert_eq!(app.phase(), Phase::Collapsed, "a drop on the pill opens nothing");
+    assert_eq!(app.take_shelf_save().unwrap().lines().next().unwrap(), files[2]);
+    let mut asked = app.take_pic_requests();
+    asked.sort();
+    assert_eq!(asked, files);
+    run(&mut app, 0.6, away);
+    assert!(app.render().w > rest + 40, "the pill says what came");
+
+    // the tab shows them; a click on a tile opens the file and closes the island
+    click(&mut app, pill);
+    app.backdrop_failed();
+    run(&mut app, 1.0, pill);
+    let p = app.tab_point(7);
+    click(&mut app, p);
+    assert_eq!(app.tab(), 7);
+    run(&mut app, 1.0, p);
+    assert_eq!(app.shelf().len(), 3);
+    let t = app.section_point(app.shelf().tile_point(1));
+    click(&mut app, t);
+    assert_eq!(app.take_open_path().as_deref(), Some(files[1].as_str()));
+    assert_eq!(app.take_shelf_save(), None);
+    assert_eq!(app.phase(), Phase::Closing);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn a_tile_is_pulled_out_of_the_island_and_files_dropped_on_the_panel_show_the_shelf() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    let (pill, away) = ((960, 24), (100, 900));
+    let (d, files) = shelf_files("open", 2);
+    run(&mut app, 0.3, away);
+    click(&mut app, pill);
+    app.backdrop_failed();
+    run(&mut app, 1.0, pill);
+    assert_eq!((app.phase(), app.tab()), (Phase::Open, 0));
+
+    // files come from another window: the panel does not close under them, and shows the shelf when they are dropped
+    let zone = app.section_point(crate::shelfview::ShelfView::zone_point());
+    app.pointer_leave();
+    app.drag_over(zone.0, zone.1);
+    run(&mut app, 3.0, away);
+    assert_eq!(app.phase(), Phase::Open);
+    app.drop_files(&files[..1]);
+    assert_eq!(app.tab(), 7);
+    run(&mut app, 2.0, away);
+    assert_eq!(app.phase(), Phase::Open, "it waits for the pointer after a drop");
+    app.drop_files(&files[1..]);
+    run(&mut app, 0.6, zone);
+    assert_eq!(app.shelf().files(), [files[1].as_str(), files[0].as_str()]);
+
+    // pulled a little: still a click; pulled further: the file goes with the pointer, the panel stays
+    let t = app.section_point(app.shelf().tile_point(0));
+    app.pointer_down(t.0, t.1);
+    app.pointer_move(t.0 + 5, t.1 + 5);
+    assert_eq!(app.take_drag_out(), None);
+    app.pointer_move(t.0 + 9, t.1);
+    assert_eq!(app.take_drag_out().as_deref(), Some(files[1].as_str()));
+    // the drag of the system swallows the rest: nothing opens, the island stays while it goes on
+    app.drag_over(t.0, t.1);
+    app.pointer_up(t.0 + 9, t.1);
+    assert_eq!(app.take_open_path(), None);
+    app.pointer_leave();
+    run(&mut app, 3.0, away);
+    assert_eq!(app.phase(), Phase::Open);
+    // another window took the file: the island closes
+    app.dragged_out(true);
+    run(&mut app, 0.4, away);
+    assert!(matches!(app.phase(), Phase::Closing | Phase::Collapsed));
+    run(&mut app, 1.0, away);
+    assert_eq!(app.phase(), Phase::Collapsed);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn the_buttons_of_the_screen_close_the_island_and_a_screenshot_lands_on_the_shelf() {
+    use crate::shelfview::{ScreenAct, ShelfView};
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.auto_collapse = false;
+    let (pill, away) = ((960, 24), (100, 900));
+    let (d, files) = shelf_files("screen", 1);
+    run(&mut app, 0.3, away);
+    for act in [ScreenAct::Shot, ScreenAct::Area, ScreenAct::Record] {
+        click(&mut app, pill);
+        app.backdrop_failed();
+        run(&mut app, 1.0, pill);
+        if app.tab() != 7 {
+            let p = app.tab_point(7);
+            click(&mut app, p);
+        }
+        run(&mut app, 0.6, pill);
+        let b = app.section_point(ShelfView::screen_point(act));
+        click(&mut app, b);
+        assert_eq!(app.take_screen_request(), Some(act));
+        assert_eq!(app.phase(), Phase::Closing);
+        run(&mut app, 1.0, away);
+        assert_eq!(app.phase(), Phase::Collapsed);
+    }
+    let rest = app.render().w;
+    app.screenshot_done(Some(&files[0]), true);
+    assert_eq!(app.take_shelf_save().unwrap(), format!("{}\n", files[0]));
+    assert_eq!(app.take_beep(), Some(false));
+    run(&mut app, 0.6, away);
+    assert!(app.render().w > rest + 40, "the pill says it is done");
+    let _ = std::fs::remove_dir_all(d);
+}

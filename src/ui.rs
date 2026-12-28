@@ -32,6 +32,7 @@ use crate::text::Fonts;
 use crate::theme;
 use crate::todoview::{TodoEvent, TodoHit, TodoView};
 use crate::clipview::{ClipEvent, ClipHit, ClipView};
+use crate::shelfview::{self, FilePic, ScreenAct, ShelfEvent, ShelfHit, ShelfView};
 use crate::sitesview::{CardPic, SitesEvent, SitesHit, SitesView};
 use crate::weather::{CityRequest, CityResult, WxRequest, WxResult};
 use crate::wxview::{WeatherView, WxEvent, WxHit};
@@ -57,6 +58,7 @@ const TAB_SYS: usize = 3;
 const TAB_SND: usize = 4;
 const TAB_CLIP: usize = 5;
 const TAB_SITES: usize = 6;
+const TAB_SHELF: usize = 7;
 const TAB_LOOK: usize = 8;
 const TAB_MORE: usize = 9;
 /// not a tab of the bar: while a timer runs the open panel shows it instead of the tabs
@@ -150,6 +152,7 @@ pub enum Hit {
     Clip(ClipHit),
     /// something in the "Сайты" tab (or in its dialog)
     Sites(SitesHit),
+    Shelf(ShelfHit),
     /// something in the "Погода" tab (or on its search card)
     Weather(WxHit),
     /// something in the "Вид" tab
@@ -409,6 +412,22 @@ pub struct App {
     open_out: Option<String>,
     icon_req: Vec<String>,
     paste_req: bool,
+    /// the tab "Полка": the files (the file of the list has to be written), a file to open or to drag out of the window,
+    /// pictures to fetch, a button of the screen that was pressed
+    shelf: ShelfView,
+    shelf_save: bool,
+    open_path: Option<String>,
+    drag_path: Option<String>,
+    pic_req: Vec<String>,
+    screen_req: Option<ScreenAct>,
+    /// files of another window are over the island: where the pointer is (screen pixels)
+    drop_at: Option<(f32, f32)>,
+    /// a file of the shelf is being dragged out of the island
+    dragging_out: bool,
+    /// where the button went down (screen pixels): a tile pulled a little further is dragged out
+    press_at: (f32, f32),
+    /// the panel closes this many seconds after a file went to another window
+    close_in: Option<f32>,
     /// the tab "Погода": the forecast and the cities (the file has to be written), the questions for the internet
     weather: WeatherView,
     wx_req: Option<WxRequest>,
@@ -652,6 +671,7 @@ impl App {
         let lyr_w = 12.0 + 14.0 + 7.0 + fonts.measure("Текст", 11.5, true) + 13.0;
         let clip = ClipView::new(&mut fonts);
         let sites = SitesView::new(&mut fonts);
+        let shelf = ShelfView::new(&mut fonts);
         let weather = WeatherView::new(&mut fonts);
         let first = tabs[TAB_MUSIC];
         let mut tab_a = [Tween::new(0.0); 10];
@@ -711,6 +731,16 @@ impl App {
             open_out: None,
             icon_req: Vec::new(),
             paste_req: false,
+            shelf,
+            shelf_save: false,
+            open_path: None,
+            drag_path: None,
+            pic_req: Vec::new(),
+            screen_req: None,
+            drop_at: None,
+            dragging_out: false,
+            press_at: (0.0, 0.0),
+            close_in: None,
             weather,
             wx_req: None,
             city_req: None,
@@ -1086,6 +1116,168 @@ impl App {
         &self.sites
     }
 
+    /// The files of the shelf from their file, once at the start.
+    pub fn load_shelf(&mut self, text: Option<&str>) {
+        self.shelf.load(text);
+    }
+
+    /// The list of the shelf has to be written.
+    pub fn take_shelf_save(&mut self) -> Option<String> {
+        if std::mem::take(&mut self.shelf_save) {
+            Some(self.shelf.text())
+        } else {
+            None
+        }
+    }
+
+    /// A tile was clicked: open this file.
+    pub fn take_open_path(&mut self) -> Option<String> {
+        self.open_path.take()
+    }
+
+    /// A tile was pulled away: the platform starts a drag with this file, and answers with `dragged_out`.
+    pub fn take_drag_out(&mut self) -> Option<String> {
+        self.drag_path.take()
+    }
+
+    /// Pictures of files that the platform should fetch (`set_file_pic` answers).
+    pub fn take_pic_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pic_req)
+    }
+
+    /// A button of the screen was pressed (the island is closing).
+    pub fn take_screen_request(&mut self) -> Option<ScreenAct> {
+        self.screen_req.take()
+    }
+
+    pub fn set_file_pic(&mut self, path: &str, pic: Option<FilePic>) {
+        self.shelf.set_pic(path, pic);
+        if self.tab == TAB_SHELF {
+            self.dirty = true;
+        }
+    }
+
+    pub fn shelf(&self) -> &ShelfView {
+        &self.shelf
+    }
+
+    /// Files of another window are over the island (screen pixels): the closed pill swells, the drop zone lights up.
+    pub fn drag_over(&mut self, sx: i32, sy: i32) {
+        if self.dragging_out {
+            return;
+        }
+        let p = Some((sx as f32, sy as f32));
+        if self.drop_at != p {
+            self.drop_at = p;
+            self.drop_glow();
+            self.dirty = true;
+        }
+    }
+
+    /// The files left the island, or were dropped on it.
+    pub fn drag_leave(&mut self) {
+        if self.drop_at.take().is_some() {
+            self.shelf.set_glow(false);
+            self.dirty = true;
+        }
+    }
+
+    fn drop_glow(&mut self) {
+        let on = match self.drop_at {
+            Some(p) if self.tab == TAB_SHELF && matches!(self.phase, Phase::Open | Phase::Opening) => {
+                let (x, y) = self.local(p);
+                self.shelf.in_zone(x - SEC.0, y - self.content_dy.v - SEC.1)
+            }
+            _ => false,
+        };
+        self.shelf.set_glow(on);
+    }
+
+    /// Files were dropped on the island: they go on the shelf. An open panel shows it, a closed one says so in the pill.
+    pub fn drop_files(&mut self, paths: &[String]) {
+        self.drag_leave();
+        let paths: Vec<String> = paths.iter().filter(|p| !p.is_empty()).cloned().collect();
+        let Some(first) = paths.first() else { return };
+        let added = self.shelf.add(&paths);
+        self.apply_shelf_quiet();
+        if matches!(self.phase, Phase::Open | Phase::Opening) {
+            // the pointer has no say yet: the panel stays for the person to see what came
+            self.keep_open = true;
+            self.outside_t = 0.0;
+            if self.tab == TAB_SHELF {
+                self.shelf.pop_in(&added);
+            } else if self.tab != TAB_TIMER {
+                self.set_tab(TAB_SHELF);
+                self.aim_lens(TAB_SHELF);
+            }
+        } else {
+            let n = paths.len();
+            let text = if n == 1 {
+                format!("На полке: {}", shelfview::file_name(first))
+            } else {
+                let word = if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) { "файла" } else if n % 10 == 1 && n % 100 != 11 { "файл" } else { "файлов" };
+                format!("На полке: {n} {word}")
+            };
+            let text = if text.chars().count() > 26 { text.chars().take(25).collect::<String>() + "…" } else { text };
+            self.flash_done(&text, 2.2);
+        }
+        self.dirty = true;
+    }
+
+    /// The drag that the platform started is over; `dropped` = some window took the file.
+    pub fn dragged_out(&mut self, dropped: bool) {
+        self.dragging_out = false;
+        self.down = None;
+        // the pointer is wherever the drag ended: the next move tells
+        self.pointer = None;
+        self.outside_t = 0.0;
+        if dropped && matches!(self.phase, Phase::Open | Phase::Opening) {
+            self.close_in = Some(0.15);
+        }
+        self.dirty = true;
+    }
+
+    /// The screenshot is taken: the file goes on the shelf, the pill says how it went.
+    pub fn screenshot_done(&mut self, file: Option<&str>, on_clipboard: bool) {
+        if let Some(f) = file {
+            let added = self.shelf.add(&[f.to_string()]);
+            self.apply_shelf_quiet();
+            if self.tab == TAB_SHELF {
+                self.shelf.pop_in(&added);
+            }
+        }
+        let text = if file.is_some() { "Скриншот готов" } else if on_clipboard { "Скриншот в буфере" } else { "Не получилось" };
+        self.flash_done(text, 2.4);
+        self.beep = Some(false);
+    }
+
+    /// Like `apply_shelf`, but without waking the interface (it runs in every tick).
+    fn apply_shelf_quiet(&mut self) {
+        for e in self.shelf.take_events() {
+            match e {
+                ShelfEvent::Screen(a) => {
+                    self.screen_req = Some(a);
+                    self.collapse();
+                }
+                ShelfEvent::Open(p) => {
+                    self.open_path = Some(p);
+                    self.collapse();
+                }
+                ShelfEvent::DragOut(p) => {
+                    self.drag_path = Some(p);
+                    self.dragging_out = true;
+                }
+                ShelfEvent::Save => self.shelf_save = true,
+                ShelfEvent::Pic(p) => self.pic_req.push(p),
+            }
+        }
+    }
+
+    fn apply_shelf(&mut self) {
+        self.apply_shelf_quiet();
+        self.dirty = true;
+    }
+
     /// Like `apply_sites`, but without waking the interface (it runs in every tick).
     fn apply_sites_quiet(&mut self) {
         for e in self.sites.take_events() {
@@ -1397,6 +1589,15 @@ impl App {
     pub fn provide_backdrop(&mut self, raw_bgra: &[u8], w: usize, h: usize) {
         if self.phase != Phase::Wait {
             return;
+        }
+        // where pictures of the screen keep coming, this one stands in for the next of them: the glass of every frame is
+        // made from the last picture, and that is the one of the pill, too small for the panel
+        if let (true, Some(r)) = (self.live.is_some(), &self.asked) {
+            let pic = LivePic { x: r.x, y: r.y, w, h, bgra: raw_bgra.to_vec() };
+            self.provide_live(pic);
+            if self.phase != Phase::Wait {
+                return;
+            }
         }
         let hole = self.asked.as_ref().map(|r| (r.hole.0.max(0) as usize, r.hole.1.max(0) as usize, r.hole.2.max(0) as usize, r.hole.3.max(0) as usize));
         self.grab = Some(Grab { raw: raw_bgra.to_vec(), w, h, hole });
@@ -1816,6 +2017,14 @@ impl App {
         self.light_dirty = true;
         self.dirty = true;
         match self.down {
+            Some(Hit::Shelf(ShelfHit::Tile(id))) => {
+                let far = 8.0 * self.scale;
+                if (sx as f32 - self.press_at.0).abs() >= far || (sy as f32 - self.press_at.1).abs() >= far {
+                    self.down = None;
+                    self.shelf.drag(id);
+                    self.apply_shelf();
+                }
+            }
             Some(Hit::Tab(_)) => self.drag_lens(),
             Some(Hit::Prog) => self.drag_progress(),
             Some(Hit::Vol) => self.drag_volume(),
@@ -1867,6 +2076,7 @@ impl App {
 
     pub fn pointer_down(&mut self, sx: i32, sy: i32) {
         self.pointer = Some((sx as f32, sy as f32));
+        self.press_at = (sx as f32, sy as f32);
         let h = self.hit();
         self.down = Some(h);
         if self.tab == TAB_MORE && !matches!(h, Hit::More(_)) {
@@ -2012,6 +2222,10 @@ impl App {
                 self.sites.click(sh);
                 self.apply_sites();
             }
+            Hit::Shelf(sh) => {
+                self.shelf.click(sh);
+                self.apply_shelf();
+            }
             Hit::Weather(wh) => {
                 self.weather.click(&mut self.fonts, wh);
                 self.apply_weather();
@@ -2062,6 +2276,15 @@ impl App {
                 }
             }
         }
+        // the tab "Полка": the tiles
+        if self.tab == TAB_SHELF && self.phase == Phase::Open {
+            if let Some((x, y)) = self.snd_local() {
+                if self.shelf.wheel(x, y, notches) {
+                    self.dirty = true;
+                    return;
+                }
+            }
+        }
         // over the text the wheel scrolls the lyrics
         if h == Hit::Panel && self.tab == TAB_MUSIC && self.lyr_on && self.phase == Phase::Open && self.lyr.has_text() {
             if let Some(p) = self.pointer {
@@ -2092,6 +2315,8 @@ impl App {
                 self.todo.leave();
                 self.clip.leave();
                 self.sites.leave();
+                self.shelf.leave();
+                self.close_in = None;
                 self.weather.leave();
                 self.look.leave();
                 self.more.leave();
@@ -2254,6 +2479,10 @@ impl App {
             self.sites.enter();
             self.apply_sites_quiet();
         }
+        if self.tab == TAB_SHELF {
+            self.shelf.enter();
+            self.apply_shelf_quiet();
+        }
         if self.tab == TAB_WEATHER {
             self.weather.enter(&mut self.fonts);
             self.apply_weather_quiet();
@@ -2270,6 +2499,15 @@ impl App {
         let dl = ((PL_MID.0 + self.pl_dx.v) * s - (PL_MID.0 - PL_BOX.0) * s2).round() as i32;
         let dt = (PL_MID.1 * s - (PL_MID.1 - PL_BOX.1) * s2).round();
         (dl, dt)
+    }
+
+    /// The room around the section in the picture of the open tab (DIP).
+    fn tab_margin(&self) -> f32 {
+        if self.tab == TAB_SHELF {
+            shelfview::BLEED
+        } else {
+            0.0
+        }
     }
 
     /// The contents on the screen stay for a moment and fade out under the new ones, so that a change of tabs never shows
@@ -2298,7 +2536,8 @@ impl App {
                 gone.push((p, ((r.0 - LB_PAD) * s).round() as i32, sdy + (r.1 - LB_PAD) * s, 1.0));
             }
         } else if let Some((_, p)) = self.tab_pix.take() {
-            gone.push((p, (SEC.0 * s).round() as i32, sdy + SEC.1 * s, 1.0));
+            let m = self.tab_margin();
+            gone.push((p, ((SEC.0 - m) * s).round() as i32, sdy + (SEC.1 - m) * s, 1.0));
         }
         if gone.is_empty() {
             return;
@@ -2341,6 +2580,7 @@ impl App {
             TAB_TODO => self.todo.leave(),
             TAB_CLIP => self.clip.leave(),
             TAB_SITES => self.sites.leave(),
+            TAB_SHELF => self.shelf.leave(),
             TAB_WEATHER => self.weather.leave(),
             TAB_MORE => self.more.leave(),
             TAB_LOOK => {
@@ -2365,6 +2605,10 @@ impl App {
         if i == TAB_SITES {
             self.sites.enter();
             self.apply_sites_quiet();
+        }
+        if i == TAB_SHELF {
+            self.shelf.enter();
+            self.apply_shelf_quiet();
         }
         if i == TAB_WEATHER {
             self.weather.enter(&mut self.fonts);
@@ -2535,6 +2779,7 @@ impl App {
         self.todo.leave();
         self.clip.leave();
         self.sites.leave();
+        self.shelf.leave();
         self.weather.leave();
         self.look.leave();
         self.apply_look();
@@ -2771,6 +3016,11 @@ impl App {
                     return Hit::Sites(h);
                 }
             }
+            if self.tab == TAB_SHELF {
+                if let Some(h) = self.shelf.hit_test(x - SEC.0, y - SEC.1) {
+                    return Hit::Shelf(h);
+                }
+            }
             if self.tab == TAB_WEATHER {
                 if let Some(h) = self.weather.hit_test(x - SEC.0, y - SEC.1) {
                     return Hit::Weather(h);
@@ -2985,6 +3235,26 @@ impl App {
             self.apply_sites_quiet();
         }
 
+        // the tab "Полка": tiles pop in, swell, leave and close up
+        if self.tab == TAB_SHELF && matches!(self.phase, Phase::Opening | Phase::Open) {
+            let down = if let Some(Hit::Shelf(h)) = self.down { Some(h) } else { None };
+            let pos = self.snd_local();
+            busy |= self.shelf.step(dt, pos, down);
+            self.apply_shelf_quiet();
+            if self.drop_at.is_some() {
+                self.drop_glow();
+            }
+        }
+        if let Some(t) = self.close_in {
+            busy = true;
+            if t <= dt {
+                self.close_in = None;
+                self.collapse();
+            } else {
+                self.close_in = Some(t - dt);
+            }
+        }
+
         // the tab "Погода": the cards pop in, the chips and the search card glide, the caret blinks, a failed forecast is asked again
         if self.tab == TAB_WEATHER && matches!(self.phase, Phase::Opening | Phase::Open) {
             let down = if let Some(Hit::Weather(h)) = self.down { Some(h) } else { None };
@@ -3033,7 +3303,7 @@ impl App {
 
         // the pill: what it shows and how it moves
         let pill_visible = matches!(self.phase, Phase::Collapsed | Phase::Wait);
-        let pill_hover = self.phase == Phase::Collapsed && hit == Hit::Pill;
+        let pill_hover = self.phase == Phase::Collapsed && (hit == Hit::Pill || self.drop_at.is_some());
         self.pill.set_playing(self.media.playing);
         if self.pill.update(dt, pill_visible, pill_hover) {
             busy = true;
@@ -3093,7 +3363,7 @@ impl App {
                 }
             }
             Phase::Open => {
-                if self.auto_collapse && self.down.is_none() && !self.todo.wants_keyboard() && !self.clip.wants_keyboard() && !self.sites.wants_keyboard() && !self.weather.wants_keyboard() && !self.more.field.has_focus() {
+                if self.auto_collapse && self.down.is_none() && self.drop_at.is_none() && !self.dragging_out && !self.todo.wants_keyboard() && !self.clip.wants_keyboard() && !self.sites.wants_keyboard() && !self.weather.wants_keyboard() && !self.more.field.has_focus() {
                     let out = match self.pointer {
                         Some(p) => !self.inside_island(p, 16.0 * self.scale),
                         None => true,
@@ -3318,6 +3588,9 @@ impl App {
         if self.tab == TAB_SITES {
             self.sites.key().hash(&mut h);
         }
+        if self.tab == TAB_SHELF {
+            self.shelf.key().hash(&mut h);
+        }
         if self.tab == TAB_WEATHER {
             self.weather.key().hash(&mut h);
         }
@@ -3420,7 +3693,7 @@ impl App {
             TAB_CLIP => self.clip.draw(&mut self.fonts, s),
             TAB_SITES => self.sites.draw(&mut self.fonts, s),
             TAB_WEATHER => self.weather.draw(&mut self.fonts, s),
-            _ => self.draw_soon(s),
+            _ => self.shelf.draw(&mut self.fonts, s),
         };
         self.tab_pix = Some((key, p));
         self.stats.panel_builds += 1;
@@ -3549,7 +3822,8 @@ impl App {
                     layers.push(LayerRef { pix: p, left: left + ((r.0 - LB_PAD) * s).round() as i32, top: dy + sdy + (r.1 - LB_PAD) * s, alpha: sec_a });
                 }
             } else if let Some((_, p)) = &self.tab_pix {
-                layers.push(LayerRef { pix: p, left: left + (SEC.0 * s).round() as i32, top: dy + sdy + SEC.1 * s, alpha: sec_a });
+                let m = self.tab_margin();
+                layers.push(LayerRef { pix: p, left: left + ((SEC.0 - m) * s).round() as i32, top: dy + sdy + (SEC.1 - m) * s, alpha: sec_a });
             }
             if let Some((_, p)) = &self.panel {
                 layers.push(LayerRef { pix: p, left, top: dy, alpha: content_a });
@@ -3916,18 +4190,6 @@ impl App {
             stroke(pm, &p, white(fg), 2.4 * f, true, None);
         }
         self.fonts.draw(pm, "Текст", ox(12.0 + 14.0 + 7.0), y(cy) + (-11.5 * LINE / 2.0 + ASC * 11.5) * k * s, 11.5 * k * s, white(fg), true);
-    }
-
-    /// A tab whose contents are not moved to the new version yet.
-    fn draw_soon(&mut self, s: f32) -> Pixmap {
-        let mut p = pm((SEC.2 * s).round() as u32, (SEC.3 * s).round() as u32);
-        let (l1, l2, gap) = (17.0 * LINE, 12.5 * LINE, 6.0);
-        let top = (SEC.3 - (l1 + gap + l2)) / 2.0;
-        let cx = SEC.2 / 2.0 * s;
-        let name = TABS[self.tab];
-        self.fonts.draw_center(&mut p, name, cx, (top + ASC * 17.0) * s, 17.0 * s, white(0.9), true);
-        self.fonts.draw_center(&mut p, "Эта вкладка скоро появится", cx, (top + l1 + gap + ASC * 12.5) * s, 12.5 * s, white(0.5), false);
-        p
     }
 
     /// The player: cover, title, artist, progress, buttons, volume. `s` = pixels per DIP of this picture (the player may be

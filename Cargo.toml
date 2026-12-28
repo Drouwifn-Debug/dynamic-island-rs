@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-island"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2021"
 description = "Dynamic Island for Windows (pill with all its modes, liquid glass, music player)"
 
@@ -37,6 +37,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Kernel",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
+  "Win32_System_Ole",
   "Win32_System_Performance",
   "Win32_System_Power",
   "Win32_System_Registry",
