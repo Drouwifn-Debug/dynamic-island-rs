@@ -2,6 +2,7 @@
 
 use dynamic_island::lyrics::LyrResult;
 use dynamic_island::media::{Cover, MediaState};
+use dynamic_island::shelfview::FilePic;
 use dynamic_island::soundview::MixItem;
 use dynamic_island::sysview::SysSample;
 use dynamic_island::weather::{CityResult, WxResult};
@@ -26,6 +27,10 @@ pub enum MediaMsg {
     Cities(CityResult),
     /// the calendar by link: the link that was asked for and the text of the file (None = not loaded)
     Ics(String, Option<String>),
+    /// the picture of a file on the shelf: the path that was asked for (None = Windows gave none)
+    ShelfPic(String, Option<FilePic>),
+    /// the screenshot is written: its file (None = it could not be saved), and whether it is on the clipboard
+    Shot(Option<String>, bool),
 }
 
 /// A tiny log file (%LOCALAPPDATA%\\DynamicIslandRs\\log.txt): the program has no console, so this is how errors can be seen.
@@ -104,6 +109,10 @@ mod magnifier;
 mod mixer;
 #[cfg(any(windows, fakewin))]
 mod net;
+#[cfg(any(windows, fakewin))]
+mod screen;
+#[cfg(any(windows, fakewin))]
+mod shelf;
 #[cfg(any(windows, fakewin))]
 mod sys;
 #[cfg(any(windows, fakewin))]

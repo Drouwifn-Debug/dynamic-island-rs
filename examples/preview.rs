@@ -741,6 +741,106 @@ fn sites(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f3
     run(app, 0.8, Some(m));
 }
 
+fn shelf(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32, Option<(i32, i32)>)) {
+    use dynamic_island::shelfview::{is_picture, FilePic, ScreenAct, ShelfView};
+    // made-up files of the user
+    let dir = std::env::temp_dir().join("di-preview-shelf");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Фото из отпуска")).unwrap();
+    let names = ["отчёт за декабрь.docx", "закат.jpg", "бюджет.xlsx", "Очень длинное имя презентации.pptx", "схема.png", "архив.zip"];
+    let mut files: Vec<String> = names
+        .iter()
+        .map(|n| {
+            let p = dir.join(n);
+            std::fs::write(&p, "x").unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    files.push(dir.join("Фото из отпуска").to_string_lossy().into_owned());
+    let tab = app.tab_point(7);
+    app.pointer_down(tab.0, tab.1);
+    app.pointer_up(tab.0, tab.1);
+    run(app, 1.0, Some(tab));
+    save("60_shelf_empty", app);
+    let zone = app.section_point(ShelfView::zone_point());
+    app.pointer_leave();
+    app.drag_over(zone.0, zone.1);
+    run(app, 0.5, None);
+    save("61_shelf_drag_over", app);
+    app.drop_files(&files);
+    run(app, 0.12, None);
+    save("62_shelf_drop_in", app);
+    for p in app.take_pic_requests() {
+        let pic = if is_picture(&p) {
+            // a "photo": a sky and a sun
+            let (w, h) = (192u32, 108u32);
+            let mut v = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let sun = ((x as f32 - 130.0).powi(2) + (y as f32 - 50.0).powi(2)).sqrt() < 22.0;
+                    let c = if sun { [255, 214, 90] } else if y > 75 { [40, 70, 60] } else { [(60 + y * 2) as u8, 120, 200] };
+                    v.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                }
+            }
+            FilePic { w, h, rgba: v, thumb: true }
+        } else {
+            let c = if p.ends_with("docx") { [42, 86, 180] } else if p.ends_with("xlsx") { [32, 124, 72] } else if p.ends_with("pptx") { [200, 80, 40] } else { [220, 180, 80] };
+            let (w, h, rgba) = fake_icon(c);
+            FilePic { w, h, rgba, thumb: false }
+        };
+        app.set_file_pic(&p, Some(pic));
+    }
+    run(app, 1.0, None);
+    save("63_shelf_files", app);
+    let t = app.section_point(app.shelf().tile_point(1));
+    app.pointer_move(t.0, t.1);
+    run(app, 0.5, Some(t));
+    save("64_shelf_hover", app);
+    let x = app.section_point(app.shelf().remove_point(1));
+    app.pointer_move(x.0, x.1);
+    run(app, 0.4, Some(x));
+    save("64_shelf_hover_x", app);
+    app.pointer_down(x.0, x.1);
+    app.pointer_up(x.0, x.1);
+    run(app, 0.1, Some(x));
+    save("64_shelf_removing", app);
+    run(app, 0.8, Some(x));
+    save("64_shelf_removed", app);
+    let b = app.section_point(ShelfView::screen_point(ScreenAct::Area));
+    app.pointer_move(b.0, b.1);
+    run(app, 0.4, Some(b));
+    save("65_shelf_hover_button", app);
+    // many files: the zone scrolls
+    let more: Vec<String> = (0..20)
+        .map(|i| {
+            let p = dir.join(format!("файл {i}.txt"));
+            std::fs::write(&p, "x").unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    app.drop_files(&more);
+    app.pointer_move(zone.0, zone.1);
+    run(app, 1.0, Some(zone));
+    save("66_shelf_full", app);
+    app.wheel(-3.0);
+    run(app, 0.6, Some(zone));
+    save("66_shelf_scrolled", app);
+    let c = app.section_point(app.shelf().clear_point());
+    app.pointer_move(c.0, c.1);
+    run(app, 0.3, Some(c));
+    app.pointer_down(c.0, c.1);
+    app.pointer_up(c.0, c.1);
+    run(app, 0.08, Some(c));
+    save("67_shelf_clearing", app);
+    run(app, 0.8, Some(c));
+    save("67_shelf_cleared", app);
+    let music = app.tab_point(0);
+    app.pointer_down(music.0, music.1);
+    app.pointer_up(music.0, music.1);
+    run(app, 0.8, Some(music));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn weather(app: &mut App, save: &dyn Fn(&str, &mut App), run: &dyn Fn(&mut App, f32, Option<(i32, i32)>)) {
     use dynamic_island::weather::{CityResult, Day, Forecast, Found, Hour, WxIcon, WxResult};
     let click = |app: &mut App, p: (i32, i32)| {
@@ -1393,6 +1493,7 @@ fn main() {
     todo(&mut app, &save, &run);
     clip(&mut app, &save, &run);
     sites(&mut app, &save, &run);
+    shelf(&mut app, &save, &run);
     weather(&mut app, &save, &run);
     look(&mut app, &save, &run);
     more(&mut app, &save, &run, center, &raw);

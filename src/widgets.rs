@@ -28,6 +28,8 @@ pub(crate) enum Kind {
     Tile,
     /// a colour dot (the `DotBtn` style): a ring fades in (`hov`) while it swells
     Dot,
+    /// a big button of the shelf (the `RowBtn` style): a faint glow, it swells a little and sinks when pressed
+    Plate,
 }
 
 /// The hover glow and the scale of a button: the four storyboards of its style (enter, leave, press, release).
@@ -68,6 +70,10 @@ impl Btn {
                         self.sc.go(0.94, 0.08, CubicOut);
                     }
                     Kind::Dot => self.sc.go(0.88, 0.08, CubicOut),
+                    Kind::Plate => {
+                        self.hov.go(0.2, 0.07, Linear);
+                        self.sc.go(0.972, 0.08, CubicOut);
+                    }
                 }
             } else {
                 match kind {
@@ -89,6 +95,10 @@ impl Btn {
                         self.sc.go(1.05, 0.30, BackOut(0.6));
                     }
                     Kind::Dot => self.sc.go(1.2, 0.30, BackOut(0.6)),
+                    Kind::Plate => {
+                        self.hov.go(0.10, 0.20, Linear);
+                        self.sc.go(1.012, 0.30, BackOut(0.6));
+                    }
                 }
             }
         }
@@ -120,6 +130,10 @@ impl Btn {
                         self.hov.go(1.0, 0.18, Linear);
                         self.sc.go(1.2, 0.34, BackOut(0.6));
                     }
+                    Kind::Plate => {
+                        self.hov.go(0.10, 0.16, Linear);
+                        self.sc.go(1.012, 0.20, CubicOut);
+                    }
                 }
             } else {
                 match kind {
@@ -131,7 +145,7 @@ impl Btn {
                         self.hov.go(0.0, 0.25, Linear);
                         self.sc.go(1.0, 0.25, Linear);
                     }
-                    Kind::Tab | Kind::Row | Kind::Tile | Kind::Dot => {
+                    Kind::Tab | Kind::Row | Kind::Tile | Kind::Dot | Kind::Plate => {
                         self.hov.go(0.0, 0.30, Linear);
                         self.sc.go(1.0, 0.30, CubicOut);
                     }

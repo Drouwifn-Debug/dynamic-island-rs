@@ -4,7 +4,7 @@
 use serde_json::{json, Map, Value};
 
 /// The files of the data folder that make up the settings.
-pub const FILES: [&str; 6] = ["settings.txt", "todos.txt", "events.txt", "pins.txt", "cities.txt", "sites.txt"];
+pub const FILES: [&str; 7] = ["settings.txt", "todos.txt", "events.txt", "pins.txt", "cities.txt", "sites.txt", "shelf.txt"];
 const APP: &str = "DynamicIslandRs";
 const SECRET_LINE: &str = "icsUrl=";
 /// a settings file is never bigger than this

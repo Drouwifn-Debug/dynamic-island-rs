@@ -16,6 +16,8 @@ pub mod lyrview;
 pub mod media;
 pub mod moreview;
 pub mod pill;
+pub mod shelfview;
+pub mod shot;
 pub mod sitesview;
 pub mod svgpath;
 pub mod soundview;

@@ -1,7 +1,7 @@
 //! The window of the island: a layered, always-on-top window that is as big as the island (plus its shadow) and is
 //! moved / resized with every frame. Pixels with zero alpha let the mouse through, so the island never blocks anything.
 
-use super::{log, magnifier, mixer, net, sys, winrt, MediaMsg};
+use super::{log, magnifier, mixer, net, screen, shelf, sys, winrt, MediaMsg};
 use dynamic_island::backup;
 use dynamic_island::calendar::{days_from_civil, parts, stamp, Mins, Now};
 use dynamic_island::ics;
@@ -11,6 +11,7 @@ use dynamic_island::liveglass::{self, LivePic};
 use dynamic_island::lyrics::LyrRequest;
 use dynamic_island::media::Cmd;
 use dynamic_island::pill::{Battery, Clock};
+use dynamic_island::shelfview::ScreenAct;
 use dynamic_island::soundview::MixCmd;
 use dynamic_island::text::Fonts;
 use dynamic_island::ui::{App, Frame, Phase, Request};
@@ -21,11 +22,11 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::Ole::OleInitialize;
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
@@ -47,6 +48,10 @@ const WM_TRAY: u32 = WM_APP + 2;
 const WM_ASKED: u32 = WM_APP + 4;
 /// a new live picture of the screen under the island (the thread of the magnifier)
 const WM_LIVE: u32 = WM_APP + 5;
+/// files were dropped on the island: they wait in `shelf::take_dropped`
+const WM_DROPPED: u32 = WM_APP + 6;
+/// a tile of the shelf was pulled away: the drag runs a message loop of its own, so it starts while the state is free
+const WM_DRAG_OUT: u32 = WM_APP + 7;
 const ASK_BACKUP: usize = 1;
 const ASK_RESTORE: usize = 2;
 const HOTKEY_ID: i32 = 1;
@@ -60,6 +65,8 @@ const TIMER_ID: usize = 1;
 const TIMER_SLOW: usize = 2;
 /// another program holds the clipboard open: the history reads it again in a moment
 const TIMER_CLIP: usize = 3;
+/// a button of the screen on the shelf: it acts once the island has closed
+const TIMER_SCREEN: usize = 4;
 /// timer_ms value that means: frames are paced by the screen refresh (the pacer thread), not by a timer
 const PACED: u32 = 1;
 static PACE_ON: AtomicBool = AtomicBool::new(false);
@@ -135,6 +142,14 @@ struct State {
     tx_wx: Sender<dynamic_island::weather::WxRequest>,
     tx_city: Sender<dynamic_island::weather::CityRequest>,
     tx_ics: Sender<String>,
+    /// files whose pictures the shelf wants
+    tx_pic: Sender<String>,
+    /// for the threads that are started when they are needed (the screenshot)
+    tx_media: Sender<MediaMsg>,
+    /// the button of the screen that was pressed, until its timer
+    screen_act: Option<ScreenAct>,
+    /// the file that is about to be dragged away
+    drag_out: Option<String>,
     /// when the calendar by link is read next
     ics_due: Option<Instant>,
     /// hidden over a full screen program
@@ -374,6 +389,46 @@ unsafe fn check_full_screen(st: &mut State) {
     }
 }
 
+/// A button of the screen of the shelf, after the island has closed.
+unsafe fn screen_action(st: &mut State, act: ScreenAct) {
+    match act {
+        ScreenAct::Shot => screenshot(st),
+        ScreenAct::Area => screen::chord(&screen::AREA),
+        ScreenAct::Record => screen::chord(&screen::RECORD),
+    }
+}
+
+/// The whole screen without the island: to the clipboard at once, to a file a moment later.
+unsafe fn screenshot(st: &mut State) {
+    let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let for_good = st.cure >= 2;
+    let excluded = for_good || SetWindowDisplayAffinity(st.hwnd, HIDDEN_FROM_CAPTURE) != 0;
+    if excluded {
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    } else {
+        // older Windows: the window is away for a blink
+        ShowWindow(st.hwnd, SW_HIDE);
+        std::thread::sleep(Duration::from_millis(140));
+    }
+    let picture = capture(st.hwnd, 0, 0, w, h, true);
+    if !excluded && st.shown && !st.hidden {
+        ShowWindow(st.hwnd, SW_SHOWNOACTIVATE);
+    } else if excluded && !for_good {
+        SetWindowDisplayAffinity(st.hwnd, 0);
+    }
+    match picture {
+        Some(bgra) => {
+            let on_clipboard = screen::to_clipboard(st.hwnd, &bgra, w as usize, h as usize);
+            screen::save(st.hwnd as isize, WM_MEDIA, st.tx_media.clone(), bgra, w as u32, h as u32, on_clipboard);
+        }
+        None => {
+            log("screenshot: the screen grab failed");
+            st.app.screenshot_done(None, false);
+        }
+    }
+}
+
 /// Whatever the interface wants from Windows: commands for the player, the screen grab, the timer.
 unsafe fn after(st: &mut State) {
     for r in st.app.take_requests() {
@@ -441,6 +496,30 @@ unsafe fn after(st: &mut State) {
     }
     for h in st.app.take_icon_requests() {
         let _ = st.tx_icon.send(h);
+    }
+    // the tab "Полка": its list, the file to open or to drag away, the pictures of the files, the buttons of the screen
+    if let Some(t) = st.app.take_shelf_save() {
+        super::save_file("shelf.txt", &t);
+    }
+    if let Some(p) = st.app.take_open_path() {
+        shelf::open(p);
+    }
+    for p in st.app.take_pic_requests() {
+        let _ = st.tx_pic.send(p);
+    }
+    if let Some(a) = st.app.take_screen_request() {
+        st.screen_act = Some(a);
+        // the island is out of the way first
+        let wait = match a {
+            ScreenAct::Shot => 520,
+            ScreenAct::Area => 650,
+            ScreenAct::Record => 550,
+        };
+        SetTimer(st.hwnd, TIMER_SCREEN, wait, None);
+    }
+    if let Some(p) = st.app.take_drag_out() {
+        st.drag_out = Some(p);
+        PostMessageW(st.hwnd, WM_DRAG_OUT, 0, 0);
     }
     // the tab "Погода": the file of cities and the questions for the internet
     if let Some(t) = st.app.take_cities_save() {
@@ -796,6 +875,8 @@ unsafe fn drain_media(st: &mut State) {
             MediaMsg::Weather(r) => st.app.weather_result(r),
             MediaMsg::Cities(r) => st.app.cities_result(r),
             MediaMsg::Ics(url, text) => ics_arrived(st, &url, text),
+            MediaMsg::ShelfPic(path, pic) => st.app.set_file_pic(&path, pic),
+            MediaMsg::Shot(file, on_clipboard) => st.app.screenshot_done(file.as_deref(), on_clipboard),
         }
     }
 }
@@ -837,6 +918,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         magnifier::POSTED.store(false, Ordering::Release);
     }
     if msg == WM_DESTROY {
+        shelf::unregister(hwnd);
         tray_remove(hwnd);
         RemoveClipboardFormatListener(hwnd);
         PostQuitMessage(0);
@@ -847,6 +929,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             ask(hwnd, wp);
             DIALOG.store(false, Ordering::Release);
         }
+        return 0;
+    }
+    if msg == WM_DRAG_OUT {
+        drag_out(hwnd);
         return 0;
     }
     // the menu of the tray icon runs its own message loop: it must not happen while the state is borrowed
@@ -904,6 +990,39 @@ fn with_state(f: impl FnOnce(&mut State)) {
                 f(st);
             }
         }
+    });
+}
+
+/// Drags a file of the shelf away. The drag has a message loop of its own: the island goes on moving under it.
+unsafe fn drag_out(hwnd: HWND) {
+    let mut path = None;
+    with_state(|st| path = st.drag_out.take());
+    let Some(path) = path else { return };
+    // the drag takes the mouse over
+    ReleaseCapture();
+    let taken = shelf::drag_out(hwnd, &path);
+    with_state(|st| {
+        // no mouse message came meanwhile: the pointer is looked up
+        st.tracking = false;
+        st.app.dragged_out(taken);
+        let (x, y) = cursor();
+        if WindowFromPoint(POINT { x, y }) == st.hwnd {
+            st.app.pointer_move(x, y);
+        } else {
+            st.app.pointer_leave();
+        }
+        after(st);
+    });
+}
+
+/// Another program drags files over the island.
+fn on_drag(d: shelf::Drag) {
+    with_state(|st| unsafe {
+        match d {
+            shelf::Drag::Over(x, y) => st.app.drag_over(x, y),
+            shelf::Drag::Leave => st.app.drag_leave(),
+        }
+        after(st);
     });
 }
 
@@ -1011,8 +1130,21 @@ unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) 
             }
             Some(0)
         }
+        WM_DROPPED => {
+            for files in shelf::take_dropped() {
+                st.app.drop_files(&files);
+            }
+            after(st);
+            Some(0)
+        }
         WM_TIMER => {
-            if wp == TIMER_ID {
+            if wp == TIMER_SCREEN {
+                KillTimer(st.hwnd, TIMER_SCREEN);
+                if let Some(act) = st.screen_act.take() {
+                    screen_action(st, act);
+                    after(st);
+                }
+            } else if wp == TIMER_ID {
                 frame(st);
             } else if wp == TIMER_SLOW {
                 poll_system(st);
@@ -1325,8 +1457,8 @@ pub fn run() {
             tries -= 1;
             std::thread::sleep(Duration::from_millis(100));
         };
-        // the dialogs and the shell want it
-        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        // the dialogs, the shell and drag and drop want it
+        OleInitialize(null());
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let fonts = match Fonts::system() {
@@ -1390,7 +1522,7 @@ pub fn run() {
         mixer::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_mix);
         let (tx_ics, rx_ics) = channel::<String>();
         net::spawn_ics(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_ics);
-        winrt::spawn(hwnd as isize, WM_MEDIA, tx_media, rx_cmd);
+        winrt::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_cmd);
 
         // the pacer: wakes the interface once per screen refresh, but only while something moves
         let hw = hwnd as isize;
@@ -1421,14 +1553,18 @@ pub fn run() {
         app.load_pins(&super::load_file("pins.txt"));
         app.load_sites(super::load_file_opt("sites.txt").as_deref());
         app.load_cities(super::load_file_opt("cities.txt").as_deref());
+        app.load_shelf(super::load_file_opt("shelf.txt").as_deref());
+        let (tx_pic, rx_pic) = channel::<String>();
+        shelf::spawn_pictures(hwnd as isize, WM_MEDIA, scale, tx_media.clone(), rx_pic);
         app.set_lyrics_on(super::load_setting("lyrics").map(|v| v != "0").unwrap_or(true));
         app.load_look(super::load_setting);
         app.load_more(super::load_setting);
         app.set_autostart(autostart_enabled());
         ST.with(|c| {
-            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, tx_ics, ics_due: None, hidden: false, live, cure: 0, frame_at: (0, 0, 0, 0), slow: false, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, tx_ics, tx_pic, tx_media, screen_act: None, drag_out: None, ics_due: None, hidden: false, live, cure: 0, frame_at: (0, 0, 0, 0), slow: false, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
         });
         tray_add(hwnd);
+        shelf::register(hwnd, WM_DROPPED, on_drag);
         log(&format!("started v{}: dpi scale {}, screen {}x{}", env!("CARGO_PKG_VERSION"), scale, screen.2, screen.3));
         // the first picture
         ST.with(|c| {
