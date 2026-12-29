@@ -13,6 +13,9 @@ use tiny_skia::*;
 pub const H: f32 = 34.0;
 /// Width of the pill at rest in DIP.
 pub const REST_W: f32 = 116.0;
+/// the pill with a check mark: its usual and its largest width
+const DONE_W: f32 = 210.0;
+const DONE_MAX_W: f32 = 300.0;
 
 const DAYS: [&str; 7] = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
 const MONTHS: [&str; 12] = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
@@ -107,6 +110,8 @@ pub struct Pill {
     artist: String,
     text: String,
     music_w: f32,
+    /// the pill with a check mark is as wide as its line needs
+    done_w: f32,
     /// 0 -> 1: a new title fades in
     pop: f32,
     playing: bool,
@@ -155,6 +160,7 @@ impl Pill {
             artist: String::new(),
             text: String::new(),
             music_w: 248.0,
+            done_w: DONE_W,
             pop: 1.0,
             playing: false,
             play_t: 0.0,
@@ -271,7 +277,9 @@ impl Pill {
     }
 
     /// A green check with a word ("Готово") for `secs` seconds.
-    pub fn flash_done(&mut self, text: &str, secs: f32) {
+    pub fn flash_done(&mut self, fonts: &mut Fonts, text: &str, secs: f32) {
+        // the check mark takes 21, the sides 15 each
+        self.done_w = (fonts.measure(text, 12.5, true) + 51.0).ceil().clamp(DONE_W, DONE_MAX_W);
         self.done = (text.to_string(), self.now + secs as f64);
     }
 
@@ -402,7 +410,7 @@ impl Pill {
             Mode::Music => self.music_w,
             Mode::Timer => 176.0,
             Mode::Charge => 150.0,
-            Mode::Done => 210.0,
+            Mode::Done => self.done_w,
             Mode::Event => 260.0,
             Mode::Vol => 220.0,
         };
@@ -570,6 +578,7 @@ impl Pill {
             Mode::Done => {
                 let px = 12.5 * k;
                 let text = if self.done.0.is_empty() { "Готово" } else { self.done.0.as_str() };
+                let text = &fonts.fit(text, 12.5, true, DONE_MAX_W - 51.0);
                 let tw = fonts.measure(text, 12.5, true);
                 let x = cx - (14.0 + 7.0 + tw) / 2.0 * k;
                 // a check mark, 12.5 x 9.5 fitted to 14 px wide

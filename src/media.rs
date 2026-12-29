@@ -50,3 +50,33 @@ pub fn decode_cover(bytes: &[u8]) -> Option<Cover> {
     let out = if target < side { image::imageops::resize(&sq, target, target, image::imageops::FilterType::Triangle) } else { sq };
     Some(Cover { w: out.width() as usize, h: out.height() as usize, rgba: out.into_raw() })
 }
+
+/// The address of the cover in an answer of api.deezer.com/search.
+pub fn deezer_cover(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let album = &v["data"][0]["album"];
+    ["cover_big", "cover_medium"].iter().find_map(|k| album[*k].as_str().filter(|u| !u.is_empty())).map(str::to_string)
+}
+
+/// The same in an answer of itunes.apple.com/search: it names a small picture, a bigger one is asked for.
+pub fn itunes_cover(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    v["results"][0]["artworkUrl100"].as_str().map(|u| u.replace("100x100", "512x512"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_are_found_in_the_answers_of_the_services() {
+        let deezer = r#"{"data":[{"title":"x","album":{"cover_medium":"https://a/m.jpg","cover_big":"https://a/b.jpg"}}],"total":1}"#;
+        assert_eq!(deezer_cover(deezer).as_deref(), Some("https://a/b.jpg"));
+        assert_eq!(deezer_cover(r#"{"data":[{"album":{"cover_big":"","cover_medium":"https://a/m.jpg"}}]}"#).as_deref(), Some("https://a/m.jpg"));
+        assert_eq!(deezer_cover(r#"{"data":[],"total":0}"#), None);
+        assert_eq!(deezer_cover("<html>"), None);
+        let itunes = r#"{"resultCount":1,"results":[{"artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg"}]}"#;
+        assert_eq!(itunes_cover(itunes).as_deref(), Some("https://is1-ssl.mzstatic.com/image/thumb/a/512x512bb.jpg"));
+        assert_eq!(itunes_cover(r#"{"resultCount":0,"results":[]}"#), None);
+    }
+}

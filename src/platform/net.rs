@@ -2,6 +2,7 @@
 
 use super::MediaMsg;
 use dynamic_island::lyrics::{resolve, LyrRequest, LyrResult, LyrState};
+use dynamic_island::media::{decode_cover, deezer_cover, itunes_cover, Cover};
 use dynamic_island::weather::{search_city, url_encode, CityRequest, CityResult, Net, Resolver, WxRequest, WxResult};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -232,6 +233,43 @@ pub fn spawn_icons(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<Str
             }
         }
     });
+}
+
+/// The thread that looks for the cover of a track on the internet when the player gives none (at Deezer, then at iTunes),
+/// as the old island did. Only the newest track matters.
+pub fn spawn_covers(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<(String, String)>) {
+    let _ = std::thread::Builder::new().name("covers".into()).spawn(move || {
+        while let Ok(mut req) = rx.recv() {
+            while let Ok(n) = rx.try_recv() {
+                req = n;
+            }
+            let (title, artist) = req;
+            let t0 = std::time::Instant::now();
+            let cover = find_cover(&title, &artist);
+            super::log(&format!("cover: '{} - {}' -> {} in {:.0} ms", artist, title, if cover.is_some() { "ok" } else { "none" }, t0.elapsed().as_secs_f32() * 1000.0));
+            if let Some(c) = cover {
+                if tx.send(MediaMsg::NetCover(title, artist, c)).is_ok() {
+                    unsafe {
+                        PostMessageW(hwnd as _, msg, 0, 0);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn find_cover(title: &str, artist: &str) -> Option<Cover> {
+    let get = |host: &str, path: &str| Http::new(host).and_then(|h| h.get_raw(path, "*/*")).map_err(|e| super::log(&format!("cover: {} -> {}", host, e))).ok();
+    let picture = |url: String| {
+        let (host, path) = dynamic_island::ics::split_url(&url)?;
+        decode_cover(&get(&host, &path)?)
+    };
+    let deezer = format!("/search?q={}&limit=1", url_encode(format!("{} {}", artist, title).trim()));
+    if let Some(c) = get("api.deezer.com", &deezer).and_then(|b| deezer_cover(&String::from_utf8_lossy(&b))).and_then(picture) {
+        return Some(c);
+    }
+    let itunes = format!("/search?term={}&limit=1", url_encode(format!("{} {}", title, artist).trim()));
+    get("itunes.apple.com", &itunes).and_then(|b| itunes_cover(&String::from_utf8_lossy(&b))).and_then(picture)
 }
 
 /// One connection per server, kept between questions.

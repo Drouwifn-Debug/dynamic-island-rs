@@ -134,7 +134,6 @@ fn crop_pill(img: &image::RgbImage, scale: f32) -> image::RgbImage {
 /// Every mode of the pill, one under another, in one picture.
 fn pills(desk: &(usize, usize, Vec<u8>), scale: f32, out: &str) {
     let mut app = App::new(fonts(), scale, (0, 0, desk.0 as i32, desk.1 as i32));
-    app.auto_collapse = false;
     app.set_clock(Clock { hour: 21, minute: 7, weekday: 3, day: 16, month: 12 });
     let center = (desk.0 as i32 / 2, (24.0 * scale) as i32);
     let mut strips: Vec<image::RgbImage> = Vec::new();
@@ -1138,7 +1137,6 @@ fn stack(strips: &[image::RgbImage], path: String) {
 fn live(desk: &(usize, usize, Vec<u8>), scale: f32, out: &str) {
     let screen = (0, 0, desk.0 as i32, desk.1 as i32);
     let mut app = App::new(fonts(), scale, screen);
-    app.auto_collapse = false;
     let center = (desk.0 as i32 / 2, (24.0 * scale) as i32);
     let s = |v: f32| (v * scale) as i32;
     let step = |app: &mut App, d: &(usize, usize, Vec<u8>), secs: f32, cursor: Option<(i32, i32)>| {
@@ -1291,7 +1289,6 @@ fn main() {
     let fonts = fonts();
     let screen = (0, 0, desk.0 as i32, desk.1 as i32);
     let mut app = App::new(fonts, scale, screen);
-    app.auto_collapse = false;
     let center = (desk.0 as i32 / 2, (24.0 * scale) as i32);
     let save = |name: &str, app: &mut App| {
         let f = app.render();

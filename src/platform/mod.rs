@@ -31,6 +31,8 @@ pub enum MediaMsg {
     ShelfPic(String, Option<FilePic>),
     /// the screenshot is written: its file (None = it could not be saved), and whether it is on the clipboard
     Shot(Option<String>, bool),
+    /// a cover found on the internet: the title and the artist it was asked for
+    NetCover(String, String, Cover),
 }
 
 /// A tiny log file (%LOCALAPPDATA%\\DynamicIslandRs\\log.txt): the program has no console, so this is how errors can be seen.

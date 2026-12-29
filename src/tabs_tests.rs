@@ -37,7 +37,6 @@ fn click(app: &mut App, p: (i32, i32)) {
 fn tabs_switch_and_the_system_is_read_only_while_its_tab_is_open() {
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let pill = (960, 24);
     run(&mut app, 0.3, pill);
     click(&mut app, pill);
@@ -78,7 +77,6 @@ fn tabs_switch_and_the_system_is_read_only_while_its_tab_is_open() {
 fn the_island_remembers_the_open_tab() {
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let pill = (960, 24);
     run(&mut app, 0.3, pill);
     click(&mut app, pill);
@@ -107,7 +105,6 @@ fn item(name: &str, vol: f32, muted: bool, active: bool) -> MixItem {
 fn the_sound_tab_lists_programs_and_sends_what_the_user_does() {
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let pill = (960, 24);
     run(&mut app, 0.3, pill);
     click(&mut app, pill);
@@ -171,7 +168,6 @@ fn the_todo_tab_takes_tasks_and_events_and_asks_for_the_keyboard_only_while_a_bo
     use crate::todoview::TodoView;
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let pill = (960, 24);
     // Wednesday 16 December 2026, 21:07
     app.set_now(Now::new(2026, 12, 16, 21, 7, 0));
@@ -263,7 +259,6 @@ fn the_clipboard_tab_copies_pins_searches_and_asks_for_the_keyboard_only_while_t
     use crate::field::{Key, Mods};
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let pill = (960, 24);
     app.load_pins("\"закреплённое\"\nbroken\n");
     assert_eq!(app.take_pins_save(), None, "loading is not a change");
@@ -353,7 +348,6 @@ fn the_sites_tab_opens_sites_edits_the_list_and_asks_for_the_keyboard_only_with_
     use crate::sitesview::SitesHit;
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let pill = (960, 24);
     app.load_sites(Some("Почта\thttps://mail.example.org/\nНовости\thttps://news.example.org/\n"));
     assert_eq!(app.take_sites_save(), None, "loading is not a change");
@@ -457,7 +451,6 @@ fn reminders_come_five_minutes_before_and_at_the_start() {
     use crate::calendar::{stamp, to_text, Now};
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     app.set_now(Now::new(2026, 12, 16, 21, 0, 0));
     app.load_todo("", &format!("{}\tСозвон\n", to_text(stamp(2026, 12, 16, 21, 10))));
     assert_eq!(app.take_beep(), None);
@@ -479,7 +472,6 @@ fn the_weather_tab_asks_for_the_forecast_and_adds_and_removes_cities() {
     use crate::weather::{parse_open_meteo, tests::open_meteo_body, CityResult, Found, WxResult};
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let pill = (960, 24);
     app.load_cities(None);
     assert!(app.take_weather_request().is_none(), "nothing is asked before the tab is looked at");
@@ -543,7 +535,6 @@ fn the_look_tab_changes_the_island_at_once_and_is_remembered() {
     use crate::pill::{IdleText, MusicText};
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let pill = (960, 24);
     app.load_look(|name| match name {
         "pillIdle" => Some("clock".to_string()),
@@ -623,7 +614,6 @@ fn the_droplet_is_dragged_along_the_bar_and_opens_the_tab_under_it() {
         let Some(f) = fonts() else { return };
         let (w, h) = ((1920.0 * scale) as i32, (1080.0 * scale) as i32);
         let mut app = App::new(f, scale, (0, 0, w, h));
-        app.auto_collapse = false;
         if !glass {
             app.load_look(|name| (name == "glass").then(|| "0".to_string()));
         }
@@ -693,7 +683,6 @@ fn value(pairs: Option<Vec<(&'static str, String)>>, name: &str) -> String {
 /// An island that is open on the tab "Ещё".
 fn on_more() -> Option<(App, (i32, i32))> {
     let mut app = App::new(fonts()?, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let pill = (960, 24);
     run(&mut app, 0.3, pill);
     click(&mut app, pill);
@@ -805,8 +794,18 @@ fn a_calendar_link_is_typed_and_its_events_reach_the_todo_tab() {
     assert!(app.take_todo_save().map_or(true, |f| f.1.is_empty()));
 }
 
+/// An open panel with the pointer somewhere far from it, and the watch of the button and Esc already begun.
+fn opened(app: &mut App) {
+    run(app, 0.3, (960, 24));
+    click(app, (960, 24));
+    app.backdrop_failed();
+    run(app, 1.0, (960, 24));
+    assert_eq!(app.phase(), Phase::Open);
+    assert!(!app.watch_input(false, false, false, 960, 24));
+}
+
 #[test]
-fn opened_by_the_hotkey_it_waits_for_the_pointer() {
+fn the_panel_stays_open_when_the_pointer_goes_away() {
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
     let away = (100, 900);
@@ -815,15 +814,136 @@ fn opened_by_the_hotkey_it_waits_for_the_pointer() {
     app.backdrop_failed();
     run(&mut app, 4.0, away);
     assert_eq!(app.phase(), Phase::Open);
+    // the pointer comes and goes: nothing closes
     run(&mut app, 0.3, (960, 200));
-    run(&mut app, 2.0, away);
-    assert_eq!(app.phase(), Phase::Collapsed);
+    app.pointer_leave();
+    run(&mut app, 5.0, away);
+    assert_eq!(app.phase(), Phase::Open);
+    // the hotkey closes it
     app.toggle();
+    run(&mut app, 1.0, away);
+    assert_eq!(app.phase(), Phase::Collapsed);
+}
+
+#[test]
+fn a_click_outside_closes_the_panel_and_a_drag_does_not() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    opened(&mut app);
+    // a click on the panel: down and up, nothing happens
+    assert!(!app.watch_input(true, false, false, 960, 300));
+    assert!(!app.watch_input(false, false, false, 960, 300));
+    // a file is dragged in from outside, a window is moved outside, something is dragged out of the panel
+    assert!(!app.watch_input(true, false, false, 100, 900));
+    assert!(!app.watch_input(false, false, false, 960, 300));
+    assert!(!app.watch_input(true, false, false, 100, 900));
+    assert!(!app.watch_input(false, false, false, 200, 900));
+    assert!(!app.watch_input(true, false, false, 960, 300));
+    assert!(!app.watch_input(false, false, false, 100, 900));
+    assert_eq!(app.phase(), Phase::Open);
+    // a click beside the panel (a hand that moves a little): closed on the release
+    assert!(!app.watch_input(true, false, false, 100, 900));
+    assert!(app.watch_input(false, false, false, 103, 902));
+    assert_eq!(app.phase(), Phase::Closing);
+    run(&mut app, 1.0, (100, 900));
+    assert_eq!(app.phase(), Phase::Collapsed);
+    // nothing to close any more
+    assert!(!app.watch_input(true, false, false, 100, 900));
+}
+
+#[test]
+fn a_click_too_quick_to_be_seen_held_still_closes() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    opened(&mut app);
+    assert!(!app.watch_input(false, true, false, 960, 300));
+    assert!(app.watch_input(false, true, false, 1700, 600));
+}
+
+#[test]
+fn what_is_held_while_the_panel_opens_is_not_a_click_outside() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    run(&mut app, 0.3, (100, 900));
+    // opened from the tray: the button is still down on the first look, and was pressed just before it
+    app.show();
     app.backdrop_failed();
-    run(&mut app, 1.0, away);
-    app.toggle();
-    run(&mut app, 1.0, away);
+    run(&mut app, 0.1, (100, 900));
+    assert!(!app.watch_input(true, true, true, 1800, 1060));
+    assert!(!app.watch_input(false, false, true, 1800, 1060));
+    assert_eq!(app.phase(), Phase::Opening);
+    // the next click closes it, also while it is still opening
+    assert!(!app.watch_input(true, false, false, 100, 900));
+    assert!(app.watch_input(false, false, false, 100, 900));
+}
+
+#[test]
+fn esc_closes_the_panel_but_not_the_press_that_a_text_box_takes() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    opened(&mut app);
+    assert!(app.watch_input(false, false, true, 960, 300));
+    assert_eq!(app.phase(), Phase::Closing);
+    run(&mut app, 1.0, (960, 24));
+
+    // the tab "Дела" with its box for a task: the keyboard is there
+    opened(&mut app);
+    let p = app.tab_point(1);
+    click(&mut app, p);
+    run(&mut app, 0.5, (960, 24));
+    let t = app.section_point(crate::todoview::TodoView::td_field_point());
+    click(&mut app, t);
+    assert!(app.keyboard_wanted());
+    app.text_input("а");
+    // Esc clears the box: the key is seen before and after the box handles it
+    assert!(!app.watch_input(false, false, true, 960, 300));
+    app.key_down(Key::Escape, Mods::default());
+    assert!(!app.watch_input(false, false, true, 960, 300));
+    assert!(!app.watch_input(false, false, false, 960, 300));
+    // the second Esc lets go of the keyboard; even if it is seen only afterwards the panel stays
+    app.key_down(Key::Escape, Mods::default());
+    assert!(!app.keyboard_wanted());
+    assert!(!app.watch_input(false, false, true, 960, 300));
+    assert!(!app.watch_input(false, false, true, 960, 300));
+    assert!(!app.watch_input(false, false, false, 960, 300));
+    assert_eq!(app.phase(), Phase::Open);
+    // Esc again, now it is for the panel; while a button is held it ends a drag and not the panel
+    assert!(!app.watch_input(true, false, false, 960, 300));
+    assert!(!app.watch_input(true, false, true, 960, 300));
+    assert!(!app.watch_input(false, false, false, 960, 300));
+    assert!(app.watch_input(false, false, true, 960, 300));
+}
+
+#[test]
+fn a_cover_from_the_internet_is_taken_only_for_the_track_that_plays() {
+    use crate::media::{Cover, MediaState};
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    app.set_media(MediaState { active: true, title: "Песня".into(), artist: "Группа".into(), ..Default::default() });
+    app.set_cover(None);
+    let cover = || Cover { w: 2, h: 2, rgba: vec![200; 16] };
+    app.set_net_cover("Другая", "Группа", cover());
+    assert!(!app.has_cover());
+    app.set_net_cover("Песня", "Группа", cover());
+    assert!(app.has_cover());
+}
+
+#[test]
+fn a_new_resolution_moves_the_island_to_the_new_middle() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    opened(&mut app);
+    assert_eq!(app.top_point().0, 960);
+    // the point the platform looks at is on the island
+    let (x, y) = app.top_point();
+    assert!(!app.watch_input(true, false, false, x, y));
+    assert!(!app.watch_input(false, false, false, x, y));
+    assert_eq!(app.phase(), Phase::Open);
+    app.set_screen((0, 0, 1280, 720));
+    assert_eq!(app.top_point().0, 640);
+    run(&mut app, 1.0, (100, 600));
     assert_eq!(app.phase(), Phase::Collapsed);
+    assert_eq!(app.top_point().0, 640);
 }
 
 /// A live picture of one colour, of the part of the screen the island asks for.
@@ -844,7 +964,6 @@ fn seen(app: &mut App, p: (i32, i32)) -> [u8; 3] {
 fn live_pictures_show_through_the_pill_and_open_the_panel() {
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let (pill, away) = ((960, 24), (100, 900));
     // the pill is watched with a little room around it
     let (x, y, w, h) = app.live_area().unwrap();
@@ -891,7 +1010,6 @@ fn live_pictures_show_through_the_pill_and_open_the_panel() {
 fn a_tab_opens_the_moment_the_button_goes_down_also_beside_its_name_and_while_opening() {
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let pill = (960, 24);
     run(&mut app, 0.3, pill);
     click(&mut app, pill);
@@ -928,7 +1046,6 @@ fn a_tab_opens_the_moment_the_button_goes_down_also_beside_its_name_and_while_op
 fn while_tabs_change_the_old_contents_fade_out_and_a_new_live_picture_waits() {
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let pill = (960, 24);
     let pic = flat_live(&app, [30, 200, 30]);
     app.provide_live(pic);
@@ -966,7 +1083,6 @@ fn while_tabs_change_the_old_contents_fade_out_and_a_new_live_picture_waits() {
 fn the_closed_pill_can_have_a_colour_of_its_own() {
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let (pill, away, spot) = ((960, 24), (100, 900), (915, 24));
     // white and solid, with the clock on it, over something dark
     app.load_look(|n| match n {
@@ -1011,7 +1127,6 @@ fn the_closed_pill_can_have_a_colour_of_its_own() {
 fn the_still_grab_stands_in_when_no_live_picture_of_the_panel_comes() {
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let pill = (960, 24);
     let pic = flat_live(&app, [220, 30, 30]);
     app.provide_live(pic);
@@ -1043,10 +1158,23 @@ fn shelf_files(name: &str, n: usize) -> (std::path::PathBuf, Vec<String>) {
 }
 
 #[test]
+fn a_long_line_beside_the_check_mark_widens_the_pill() {
+    let Some(f) = fonts() else { return };
+    let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
+    let away = (100, 900);
+    run(&mut app, 0.6, away);
+    app.flash_done("Готово", 2.4);
+    run(&mut app, 0.8, away);
+    let usual = app.render().w;
+    app.flash_done("На полке: фото из отпуска на мо…", 2.4);
+    run(&mut app, 0.8, away);
+    assert!(app.render().w > usual, "{usual} -> {}", app.render().w);
+}
+
+#[test]
 fn files_dropped_on_the_closed_island_wait_on_the_shelf() {
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let (pill, away) = ((960, 24), (100, 900));
     let (d, files) = shelf_files("closed", 3);
     run(&mut app, 0.6, away);
@@ -1140,7 +1268,6 @@ fn the_buttons_of_the_screen_close_the_island_and_a_screenshot_lands_on_the_shel
     use crate::shelfview::{ScreenAct, ShelfView};
     let Some(f) = fonts() else { return };
     let mut app = App::new(f, 1.0, (0, 0, 1920, 1080));
-    app.auto_collapse = false;
     let (pill, away) = ((960, 24), (100, 900));
     let (d, files) = shelf_files("screen", 1);
     run(&mut app, 0.3, away);

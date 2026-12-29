@@ -391,8 +391,13 @@ pub struct App {
     timer_shown: (Option<u32>, &'static str, bool),
     /// the tab to come back to after the timer screen
     tab_before: usize,
-    /// opened by the hotkey: stays until the pointer has been on it
-    keep_open: bool,
+    /// The watch of the main mouse button and of Esc while the panel is open (the island does not take the focus, so
+    /// Windows tells it nothing about clicks elsewhere): what they were at the last look. None = no look since it opened.
+    watch: Option<(bool, bool)>,
+    /// where the main button went down outside the island
+    press_outside: Option<(i32, i32)>,
+    /// Esc was taken by a text box: that press does not close the panel
+    esc_for_field: bool,
     /// the lens has to be drawn again (not more often than every 40 ms while a slider is dragged)
     glass_stale: bool,
     glass_at: f32,
@@ -548,8 +553,6 @@ pub struct App {
     rim: compose::RimCache,
     light_at: f32,
     light_dirty: bool,
-    outside_t: f32,
-    pub auto_collapse: bool,
 
     cmds: Vec<Cmd>,
     dirty: bool,
@@ -716,7 +719,9 @@ impl App {
             timer_view,
             timer_shown: (None, "", false),
             tab_before: TAB_MUSIC,
-            keep_open: false,
+            watch: None,
+            press_outside: None,
+            esc_for_field: false,
             glass_stale: false,
             glass_at: 0.0,
             mix_cmds: Vec::new(),
@@ -832,8 +837,6 @@ impl App {
             rim: Default::default(),
             light_at: 0.0,
             light_dirty: false,
-            outside_t: 0.0,
-            auto_collapse: true,
             cmds: Vec::new(),
             dirty: true,
             busy: false,
@@ -867,6 +870,17 @@ impl App {
             self.rewash();
         }
         self.dirty = true;
+    }
+
+    /// A cover found on the internet for a track the player gave none for; by now another track may be playing.
+    pub fn set_net_cover(&mut self, title: &str, artist: &str, c: Cover) {
+        if self.media.title == title && self.media.artist == artist && self.cover_big.is_none() {
+            self.set_cover(Some(c));
+        }
+    }
+
+    pub fn has_cover(&self) -> bool {
+        self.cover_big.is_some()
     }
 
     pub fn set_cover(&mut self, c: Option<Cover>) {
@@ -1011,6 +1025,9 @@ impl App {
     pub fn key_down(&mut self, k: Key, m: Mods) {
         if !self.keyboard_wanted() {
             return;
+        }
+        if k == Key::Escape {
+            self.esc_for_field = true;
         }
         if self.tab == TAB_MORE {
             self.more.field.key(k, m);
@@ -1201,9 +1218,6 @@ impl App {
         let added = self.shelf.add(&paths);
         self.apply_shelf_quiet();
         if matches!(self.phase, Phase::Open | Phase::Opening) {
-            // the pointer has no say yet: the panel stays for the person to see what came
-            self.keep_open = true;
-            self.outside_t = 0.0;
             if self.tab == TAB_SHELF {
                 self.shelf.pop_in(&added);
             } else if self.tab != TAB_TIMER {
@@ -1230,7 +1244,6 @@ impl App {
         self.down = None;
         // the pointer is wherever the drag ended: the next move tells
         self.pointer = None;
-        self.outside_t = 0.0;
         if dropped && matches!(self.phase, Phase::Open | Phase::Opening) {
             self.close_in = Some(0.15);
         }
@@ -1510,7 +1523,7 @@ impl App {
 
     /// The pill shows a green check and `text` for `secs` seconds.
     pub fn flash_done(&mut self, text: &str, secs: f32) {
-        self.pill.flash_done(text, secs);
+        self.pill.flash_done(&mut self.fonts, text, secs);
         self.dirty = true;
     }
 
@@ -1841,10 +1854,9 @@ impl App {
         self.dirty = true;
     }
 
-    /// Opens the panel without a click on it (the tray, the hotkey): it stays until the pointer has been there.
+    /// Opens the panel without a click on it (the tray, the hotkey).
     pub fn show(&mut self) {
         if self.phase == Phase::Collapsed {
-            self.keep_open = true;
             self.request_open();
         }
     }
@@ -2339,6 +2351,22 @@ impl App {
 
     // ------------------------------------------------------------------ state
 
+    /// A point of the screen that the island covers, open or closed (for the platform: is something over it?).
+    pub fn top_point(&self) -> (i32, i32) {
+        let (cx, top) = self.anchor();
+        (cx.round() as i32, (top + 16.0 * self.scale).round() as i32)
+    }
+
+    /// The resolution of the screen changed: the island goes to the middle of the new one.
+    pub fn set_screen(&mut self, screen: (i32, i32, i32, i32)) {
+        if self.screen != screen {
+            self.collapse();
+            self.screen = screen;
+            self.pointer = None;
+        }
+        self.dirty = true;
+    }
+
     fn anchor(&self) -> (f32, f32) {
         let (sx, sy, sw, _) = self.screen;
         (sx as f32 + sw as f32 / 2.0, sy as f32 + TOP * self.scale)
@@ -2384,7 +2412,44 @@ impl App {
         });
         self.phase = Phase::Wait;
         self.t_phase = 0.0;
+        // the watch starts anew: the click that opened the panel is not one outside of it
+        self.watch = None;
+        self.press_outside = None;
+        self.esc_for_field = false;
         self.dirty = true;
+    }
+
+    /// The main mouse button and Esc as they are now, wherever the mouse is (screen pixels). A click outside the open
+    /// panel closes it, and so does Esc; nothing else does that by itself. `tapped` = the button went down and up between
+    /// two looks. True = the panel was closed by this.
+    pub fn watch_input(&mut self, down: bool, tapped: bool, esc: bool, sx: i32, sy: i32) -> bool {
+        if !matches!(self.phase, Phase::Open | Phase::Opening) {
+            return false;
+        }
+        if !esc {
+            self.esc_for_field = false;
+        }
+        let Some((was_down, was_esc)) = self.watch.replace((down, esc)) else {
+            // the first look: what is held now is not a click
+            return false;
+        };
+        let outside = !self.covers(sx, sy);
+        if down && !was_down {
+            self.press_outside = outside.then_some((sx, sy));
+        }
+        let mut close = false;
+        if !down && (was_down || tapped) {
+            let from = if was_down { self.press_outside.take() } else { Some((sx, sy)) };
+            // a drag (a file on its way to the shelf, a window that is moved) is not a click
+            let still = 8.0 * self.scale;
+            close = outside && from.is_some_and(|(x, y)| ((sx - x).abs() as f32) <= still && ((sy - y).abs() as f32) <= still);
+        }
+        // (Esc while a button is held ends a drag)
+        close |= esc && !was_esc && !down && !self.esc_for_field && !self.keyboard_wanted();
+        if close {
+            self.collapse();
+        }
+        close
     }
 
     fn tune_all(&mut self, resp: f32, zeta: f32) {
@@ -2411,7 +2476,6 @@ impl App {
         self.t_phase = 0.0;
         self.expanded = true;
         self.big = true;
-        self.outside_t = 0.0;
         self.tune_all(0.52, 0.82);
         self.aim(PANEL_W, PANEL_H, PANEL_R);
         // the glass is there almost at once (a slow fade would show the sharp desktop and its blurred copy together), the
@@ -2788,7 +2852,6 @@ impl App {
         if self.tab == TAB_TIMER {
             self.tab = self.tab_before;
         }
-        self.keep_open = false;
         self.grab = None;
         self.glass_stale = false;
         self.dim = None;
@@ -2921,6 +2984,14 @@ impl App {
         let s = self.scale;
         let (cx, top) = self.anchor();
         ((p.0 - (cx - PANEL_W * s / 2.0)) / s, (p.1 - top) / s)
+    }
+
+    /// The point (screen pixels) is on the island: as it is now, or as it will be when it has opened.
+    fn covers(&self, sx: i32, sy: i32) -> bool {
+        let (px, py) = self.local((sx as f32, sy as f32));
+        let w = self.w.x.max(self.w.target);
+        let h = self.h.x.max(self.h.target);
+        (px - PANEL_W / 2.0).abs() <= w / 2.0 && py >= 0.0 && py <= h
     }
 
     fn inside_island(&self, p: (f32, f32), grow: f32) -> bool {
@@ -3363,23 +3434,6 @@ impl App {
                 }
             }
             Phase::Open => {
-                if self.auto_collapse && self.down.is_none() && self.drop_at.is_none() && !self.dragging_out && !self.todo.wants_keyboard() && !self.clip.wants_keyboard() && !self.sites.wants_keyboard() && !self.weather.wants_keyboard() && !self.more.field.has_focus() {
-                    let out = match self.pointer {
-                        Some(p) => !self.inside_island(p, 16.0 * self.scale),
-                        None => true,
-                    };
-                    if !out {
-                        self.keep_open = false;
-                    }
-                    if out && !self.keep_open {
-                        self.outside_t += dt;
-                        if self.outside_t > 1.2 {
-                            self.collapse();
-                        }
-                    } else {
-                        self.outside_t = 0.0;
-                    }
-                }
                 if self.tab == TAB_MUSIC && (self.media.playing || self.drag_frac.is_some()) {
                     let key = ((self.position_ms() / 250.0) as u64) * 4 + (self.drag_frac.is_some() as u64);
                     if key != self.last_key {
