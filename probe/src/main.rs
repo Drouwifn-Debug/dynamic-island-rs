@@ -660,9 +660,21 @@ fn main() {
         tray_click(island);
         pump(1200);
         say!(log, "the tray icon opened it: {}", is_open(island));
+        for round in 0..3 {
+            tray_click(island);
+            let t = Instant::now();
+            while is_open(island) && t.elapsed() < Duration::from_millis(4000) {
+                pump(50);
+            }
+            say!(log, "the tray icon closed it: {} after {} ms", !is_open(island), t.elapsed().as_millis());
+            pump(500);
+            tray_click(island);
+            pump(1200);
+            say!(log, "round {round}: and opened again: {}", is_open(island));
+        }
         tray_click(island);
-        pump(900);
-        say!(log, "the tray icon closed it: {}", !is_open(island));
+        pump(1500);
+        say!(log, "closed for the next check: {}", !is_open(island));
 
         // 11. another "always on top" window over the pill: the island takes its place back
         let cover = window("probeCover", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, (sw / 2 - 90, 0, 180, 70));
