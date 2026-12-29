@@ -67,6 +67,8 @@ const TIMER_SLOW: usize = 2;
 const TIMER_CLIP: usize = 3;
 /// a button of the screen on the shelf: it acts once the island has closed
 const TIMER_SCREEN: usize = 4;
+/// while the panel is open: the mouse button and Esc, for a click elsewhere (the window does not have the focus)
+const TIMER_WATCH: usize = 5;
 /// timer_ms value that means: frames are paced by the screen refresh (the pacer thread), not by a timer
 const PACED: u32 = 1;
 static PACE_ON: AtomicBool = AtomicBool::new(false);
@@ -74,6 +76,7 @@ static PACE_PENDING: AtomicBool = AtomicBool::new(false);
 const CMD_AUTOSTART: usize = 1;
 const CMD_OPEN: usize = 3;
 const CMD_EXIT: usize = 2;
+const CMD_LOGS: usize = 4;
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_NAME: &str = "DynamicIslandRs";
 
@@ -154,6 +157,10 @@ struct State {
     ics_due: Option<Instant>,
     /// hidden over a full screen program
     hidden: bool,
+    /// TIMER_WATCH is running
+    watching: bool,
+    /// the panel was open when the button went down on the icon in the tray
+    tray_was_open: bool,
     /// the live picture of what lies under the island (None: Windows does not give one)
     live: Option<magnifier::Grabber>,
     /// what has been done so far about pictures with the island in them
@@ -618,6 +625,16 @@ fn end_anim(st: &mut State) {
 }
 
 unsafe fn schedule(st: &mut State) {
+    // the panel is open: clicks elsewhere and Esc are looked for
+    let watch = !st.hidden && matches!(st.app.phase(), Phase::Opening | Phase::Open);
+    if watch != st.watching {
+        if watch {
+            SetTimer(st.hwnd, TIMER_WATCH, 10, None);
+        } else {
+            KillTimer(st.hwnd, TIMER_WATCH);
+        }
+        st.watching = watch;
+    }
     // while the island is hidden (a game or a film on the whole screen) it moves on only slowly
     let want = st.app.next_tick_ms().map(|ms| if st.hidden { ms.max(100) } else { ms });
     // what moves is drawn in step with the screen: the timer of Windows is too coarse for it (33 ms become 31 or 47)
@@ -684,11 +701,49 @@ unsafe fn frame(st: &mut State) {
     after(st);
 }
 
+/// The main mouse button and Esc as they are now, whoever has the mouse and the keyboard: the island never takes the focus,
+/// so this is how it learns about a click elsewhere.
+unsafe fn watch(st: &mut State) {
+    // (the buttons of the mouse as they are: with swapped buttons the main one is the right one)
+    let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+    let state = GetAsyncKeyState(button as i32) as u16;
+    let esc = GetAsyncKeyState(VK_ESCAPE as i32) < 0;
+    let (x, y) = cursor();
+    // the lowest bit: pressed since the last look (a tap of a touchpad can be shorter than the step of the timer)
+    if st.app.watch_input(state & 0x8000 != 0, state & 1 != 0, esc, x, y) {
+        after(st);
+    }
+}
+
+/// Another "always on top" window may have been put over the island: it takes its place back. Not from a menu, and not
+/// from a window over the whole screen (the overlay of the snipping tool, say), which is meant to cover everything.
+unsafe fn keep_on_top(st: &mut State) {
+    if !st.shown || st.hidden {
+        return;
+    }
+    let (x, y) = st.app.top_point();
+    let over = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+    if over.is_null() || over == st.hwnd {
+        return;
+    }
+    let mut r: RECT = std::mem::zeroed();
+    GetWindowRect(over, &mut r);
+    let whole = r.left <= 0 && r.top <= 0 && r.right >= GetSystemMetrics(SM_CXSCREEN) && r.bottom >= GetSystemMetrics(SM_CYSCREEN);
+    let topmost = GetWindowLongPtrW(over, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+    let mut class = [0u16; 16];
+    let n = GetClassNameW(over, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+    let menu = String::from_utf16_lossy(&class[..n]) == "#32768";
+    if !menu && !(whole && topmost) {
+        SetWindowPos(st.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
 /// The clock and the battery: asked about once a second (cheap), the interface wakes up only when something changed.
 unsafe fn poll_system(st: &mut State) {
     let mut t: SYSTEMTIME = std::mem::zeroed();
     GetLocalTime(&mut t);
     check_full_screen(st);
+    keep_on_top(st);
     if st.ics_due.is_some_and(|t| Instant::now() >= t) {
         request_ics(st);
     }
@@ -867,6 +922,7 @@ unsafe fn drain_media(st: &mut State) {
         match m {
             MediaMsg::State(s) => st.app.set_media(s),
             MediaMsg::Cover(c) => st.app.set_cover(c),
+            MediaMsg::NetCover(title, artist, c) => st.app.set_net_cover(&title, &artist, c),
             MediaMsg::Volume(v, m) => st.app.set_volume(v, m),
             MediaMsg::Lyrics(r) => st.app.set_lyrics(r),
             MediaMsg::Sys(r) => st.app.set_sys(r),
@@ -939,10 +995,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     if msg == WM_TRAY {
         let ev = (lp & 0xFFFF) as u32;
         if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+            // the panel as it is now: a click on an item of the menu is outside it and closes it
+            let mut open = false;
+            with_state(|st| open = matches!(st.app.phase(), Phase::Wait | Phase::Opening | Phase::Open));
             let cmd = tray_menu(hwnd);
             if cmd == CMD_EXIT {
                 DestroyWindow(hwnd);
                 return 0;
+            }
+            if cmd == CMD_LOGS {
+                open_logs();
             }
             with_state(|st| match cmd {
                 CMD_AUTOSTART => {
@@ -951,17 +1013,28 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     after(st);
                 }
                 CMD_OPEN if !st.hidden => {
-                    st.app.show();
+                    if open {
+                        st.app.collapse();
+                    } else {
+                        st.app.show();
+                    }
                     after(st);
                 }
                 _ => {}
             });
-        } else if ev == WM_LBUTTONDBLCLK {
+        } else if ev == WM_LBUTTONDOWN {
+            // what the click finds: by the time the button is up the click outside may already have closed the panel
+            with_state(|st| st.tray_was_open = matches!(st.app.phase(), Phase::Wait | Phase::Opening | Phase::Open));
+        } else if ev == WM_LBUTTONUP {
             with_state(|st| {
                 if st.hidden {
                     return;
                 }
-                st.app.show();
+                if st.tray_was_open {
+                    st.app.collapse();
+                } else {
+                    st.app.show();
+                }
                 after(st);
             });
         }
@@ -1097,6 +1170,11 @@ unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) 
             after(st);
             Some(0)
         }
+        WM_DISPLAYCHANGE => {
+            st.app.set_screen((0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
+            frame(st);
+            Some(0)
+        }
         WM_HOTKEY => {
             // not while the island is hidden over a game
             if !st.hidden && !(st.app.phase() == Phase::Wait) {
@@ -1146,6 +1224,8 @@ unsafe fn handle(st: &mut State, hwnd: HWND, msg: u32, wp: WPARAM, _lp: LPARAM) 
                 }
             } else if wp == TIMER_ID {
                 frame(st);
+            } else if wp == TIMER_WATCH {
+                watch(st);
             } else if wp == TIMER_SLOW {
                 poll_system(st);
                 after(st);
@@ -1271,9 +1351,10 @@ unsafe fn tray_menu(hwnd: HWND) -> usize {
     if menu.is_null() {
         return 0;
     }
-    AppendMenuW(menu, MF_STRING, CMD_OPEN, w("Открыть").as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_OPEN, w("Развернуть / свернуть").as_ptr());
     let flags = if autostart_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
     AppendMenuW(menu, flags, CMD_AUTOSTART, w("Запускать вместе с Windows").as_ptr());
+    AppendMenuW(menu, MF_STRING, CMD_LOGS, w("Открыть папку с логами").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, CMD_EXIT, w("Выход").as_ptr());
     let mut p = POINT { x: 0, y: 0 };
@@ -1283,6 +1364,15 @@ unsafe fn tray_menu(hwnd: HWND) -> usize {
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
     cmd as usize
+}
+
+/// The folder with the log (and the files of the user) in the Explorer.
+fn open_logs() {
+    if let Ok(d) = std::env::var("LOCALAPPDATA") {
+        let dir = std::path::PathBuf::from(d).join("DynamicIslandRs");
+        let _ = std::fs::create_dir_all(&dir);
+        shelf::open(dir.to_string_lossy().into_owned());
+    }
 }
 
 // ---------------------------------------------------------------------------------------------- autostart
@@ -1522,7 +1612,9 @@ pub fn run() {
         mixer::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_mix);
         let (tx_ics, rx_ics) = channel::<String>();
         net::spawn_ics(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_ics);
-        winrt::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_cmd);
+        let (tx_art, rx_art) = channel::<(String, String)>();
+        net::spawn_covers(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_art);
+        winrt::spawn(hwnd as isize, WM_MEDIA, tx_media.clone(), rx_cmd, tx_art);
 
         // the pacer: wakes the interface once per screen refresh, but only while something moves
         let hw = hwnd as isize;
@@ -1561,7 +1653,7 @@ pub fn run() {
         app.load_more(super::load_setting);
         app.set_autostart(autostart_enabled());
         ST.with(|c| {
-            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, tx_ics, tx_pic, tx_media, screen_act: None, drag_out: None, ics_due: None, hidden: false, live, cure: 0, frame_at: (0, 0, 0, 0), slow: false, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
+            *c.borrow_mut() = Some(State { hwnd, app, rx: rx_media, tx_cmd, tx_mix, tx_lyr, tx_icon, tx_wx, tx_city, tx_ics, tx_pic, tx_media, screen_act: None, drag_out: None, ics_due: None, hidden: false, watching: false, tray_was_open: false, live, cure: 0, frame_at: (0, 0, 0, 0), slow: false, dib: Dib::new(), last: Instant::now(), timer_ms: 0, tracking: false, shown: false, scale, pacer, anim_start: None, anim_frames: 0, anim_present_ms: 0.0, kbd: false, prev_fg: null_mut(), hi_surrogate: 0, clip_tries: 0 });
         });
         tray_add(hwnd);
         shelf::register(hwnd, WM_DROPPED, on_drag);

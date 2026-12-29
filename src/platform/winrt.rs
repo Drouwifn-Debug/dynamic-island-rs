@@ -6,12 +6,12 @@ use dynamic_island::media::Cmd;
 use std::sync::mpsc::{Receiver, Sender};
 
 #[cfg(not(windows))]
-pub fn spawn(_hwnd: isize, _msg: u32, _tx: Sender<MediaMsg>, _rx: Receiver<Cmd>) {}
+pub fn spawn(_hwnd: isize, _msg: u32, _tx: Sender<MediaMsg>, _rx: Receiver<Cmd>, _art: Sender<(String, String)>) {}
 
 #[cfg(windows)]
-pub fn spawn(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<Cmd>) {
+pub fn spawn(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<Cmd>, art: Sender<(String, String)>) {
     let _ = std::thread::Builder::new().name("media".into()).spawn(move || {
-        if let Err(e) = imp::run(hwnd, msg, tx, rx) {
+        if let Err(e) = imp::run(hwnd, msg, tx, rx, art) {
             super::log(&format!("media thread stopped: {}", e));
         }
     });
@@ -21,7 +21,8 @@ pub fn spawn(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<Cmd>) {
 mod imp {
     use super::{Cmd, MediaMsg, Receiver, Sender};
     use dynamic_island::media::{decode_cover, MediaState};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::hash::{Hash, Hasher};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use windows::core::{Interface, Result};
     use windows::Media::Control::{GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager, GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status};
     use windows::Storage::Streams::{DataReader, IRandomAccessStream};
@@ -56,7 +57,21 @@ mod imp {
         dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
     }
 
-    pub fn run(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<Cmd>) -> Result<()> {
+    /// The cover of the track that plays: some players hand it out a moment after the title, some hand out the previous one
+    /// first, and some never give one (then it is looked for on the internet).
+    #[derive(Default)]
+    struct Art {
+        track: String,
+        since: Option<Instant>,
+        /// what the picture that was sent looked like (None: the player has given none)
+        sig: Option<u64>,
+        asked: bool,
+    }
+
+    /// How long after a new track the player is asked again for its cover.
+    const ART_SETTLES: Duration = Duration::from_millis(2600);
+
+    pub fn run(hwnd: isize, msg: u32, tx: Sender<MediaMsg>, rx: Receiver<Cmd>, net_art: Sender<(String, String)>) -> Result<()> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -65,7 +80,7 @@ mod imp {
         let mut endpoint = unsafe { open_volume() }.ok();
         let mut last_vol = -1.0f32;
         let mut last_mute = false;
-        let mut last_track = String::new();
+        let mut art = Art::default();
         let mut last_state = MediaState::default();
         let mut round = 0u32;
         loop {
@@ -104,7 +119,7 @@ mod imp {
             }
             let every = if last_state.active && last_state.playing { 3 } else { 6 };
             if force || round % every == 0 {
-                let state = read_state(&manager, &mut last_track, &link).unwrap_or_default();
+                let state = read_state(&manager, &mut art, &link, &net_art).unwrap_or_default();
                 if state != last_state {
                     last_state = state.clone();
                     link.send(MediaMsg::State(state));
@@ -171,12 +186,12 @@ mod imp {
         }
     }
 
-    fn read_state(manager: &Manager, last_track: &mut String, link: &Link) -> Result<MediaState> {
+    fn read_state(manager: &Manager, art: &mut Art, link: &Link, net_art: &Sender<(String, String)>) -> Result<MediaState> {
         let session = match manager.GetCurrentSession() {
             Ok(s) => s,
             Err(_) => {
-                if !last_track.is_empty() {
-                    last_track.clear();
+                if !art.track.is_empty() {
+                    *art = Art::default();
                     link.send(MediaMsg::Cover(None));
                 }
                 return Ok(MediaState::default());
@@ -187,12 +202,22 @@ mod imp {
         let artist = props.Artist()?.to_string();
         let album = props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
 
-        // the cover is read only when the track changes
+        // the cover is read when the track changes and for a moment after it, not all the time
         let track = format!("{}\u{1}{}\u{1}{}", title, artist, album);
-        if track != *last_track {
-            *last_track = track;
-            let cover = props.Thumbnail().ok().and_then(read_cover);
-            link.send(MediaMsg::Cover(cover));
+        let new = track != art.track;
+        if new {
+            *art = Art { track, since: Some(Instant::now()), sig: None, asked: false };
+        }
+        if new || art.since.is_some_and(|t| t.elapsed() < ART_SETTLES) {
+            let bytes = props.Thumbnail().ok().and_then(read_thumbnail);
+            let sig = bytes.as_deref().map(signature);
+            if new || (sig.is_some() && sig != art.sig) {
+                art.sig = sig;
+                link.send(MediaMsg::Cover(bytes.as_deref().and_then(decode_cover)));
+            }
+        } else if art.sig.is_none() && !art.asked && !title.is_empty() {
+            art.asked = true;
+            let _ = net_art.send((title.clone(), artist.clone()));
         }
 
         let playing = session.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).map(|s| s == Status::Playing).unwrap_or(false);
@@ -216,7 +241,13 @@ mod imp {
         Ok(MediaState { active: !(title.is_empty() && artist.is_empty()), title, artist, album, source, playing, position_ms, duration_ms: dur_ms })
     }
 
-    fn read_cover(r: windows::Storage::Streams::IRandomAccessStreamReference) -> Option<dynamic_island::media::Cover> {
+    fn signature(bytes: &[u8]) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        h.finish()
+    }
+
+    fn read_thumbnail(r: windows::Storage::Streams::IRandomAccessStreamReference) -> Option<Vec<u8>> {
         let stream = r.OpenReadAsync().ok()?.get().ok()?;
         let ras = stream.cast::<IRandomAccessStream>().ok()?;
         let size = ras.Size().ok()?;
@@ -228,6 +259,6 @@ mod imp {
         reader.LoadAsync(size as u32).ok()?.get().ok()?;
         let mut buf = vec![0u8; size as usize];
         reader.ReadBytes(&mut buf).ok()?;
-        decode_cover(&buf)
+        Some(buf)
     }
 }

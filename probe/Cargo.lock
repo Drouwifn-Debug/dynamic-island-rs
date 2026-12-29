@@ -267,6 +267,7 @@ version = "0.0.0"
 dependencies = [
  "dynamic-island",
  "tiny-skia",
+ "windows",
  "windows-sys",
 ]
 

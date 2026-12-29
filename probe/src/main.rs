@@ -227,6 +227,55 @@ unsafe fn hotkey(island: HWND) {
     PostMessageW(island, WM_HOTKEY, 1, 0);
 }
 
+unsafe fn key(vk: u16, down: bool) {
+    let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if down { 0 } else { KEYEVENTF_KEYUP }, time: 0, dwExtraInfo: 0 } } };
+    SendInput(1, &i, std::mem::size_of::<INPUT>() as i32);
+}
+
+/// The window of the island is as big as what it shows.
+unsafe fn is_open(island: HWND) -> bool {
+    let mut r: RECT = std::mem::zeroed();
+    GetWindowRect(island, &mut r);
+    IsWindowVisible(island) != 0 && r.bottom - r.top > 300
+}
+
+unsafe fn is_on_top(island: HWND, x: i32, y: i32) -> bool {
+    GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == island
+}
+
+/// A click on the icon in the tray, as the Explorer passes it on.
+unsafe fn tray_click(island: HWND) {
+    PostMessageW(island, WM_APP + 2, 0, WM_LBUTTONDOWN as isize);
+    pump(60);
+    PostMessageW(island, WM_APP + 2, 0, WM_LBUTTONUP as isize);
+}
+
+/// The probe plays "music" the way a player does: a media session of Windows with a title and no cover.
+#[cfg(not(windows))]
+fn player(_hwnd: isize) -> Result<(), String> {
+    Err("not Windows".into())
+}
+
+#[cfg(windows)]
+fn player(hwnd: isize) -> windows::core::Result<windows::Media::SystemMediaTransportControls> {
+    use windows::core::{factory, HSTRING};
+    use windows::Media::{MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls};
+    use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
+    let interop = factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()?;
+    let controls: SystemMediaTransportControls = unsafe { interop.GetForWindow(windows::Win32::Foundation::HWND(hwnd as *mut c_void))? };
+    controls.SetIsEnabled(true)?;
+    controls.SetIsPlayEnabled(true)?;
+    controls.SetIsPauseEnabled(true)?;
+    let shown = controls.DisplayUpdater()?;
+    shown.SetType(MediaPlaybackType::Music)?;
+    let music = shown.MusicProperties()?;
+    music.SetTitle(&HSTRING::from("Get Lucky"))?;
+    music.SetArtist(&HSTRING::from("Daft Punk"))?;
+    shown.Update()?;
+    controls.SetPlaybackStatus(MediaPlaybackStatus::Playing)?;
+    Ok(controls)
+}
+
 // ------------------------------------------------------------- drag and drop
 
 unsafe fn release(obj: *mut c_void) {
@@ -563,6 +612,102 @@ fn main() {
             pump(if round % 3 == 0 { 1600 } else { 500 });
         }
         say!(log, "{frames} pictures of the opening panel: darkest mean {:.0}, most black pixels {:.0}%", worst.0, worst.1);
+
+        // 9. closing: the pointer going away does nothing; a click outside and Esc close, a drag outside does not
+        mouse_to(away.0, away.1);
+        pump(1000);
+        click(sw / 2, 24);
+        pump(1200);
+        say!(log, "opened by a click on the pill: {}", is_open(island));
+        mouse_to(away.0, away.1);
+        pump(4000);
+        say!(log, "4 s after the pointer went away it is still open: {}", is_open(island));
+        mouse_to(60, sh - 300);
+        button(true);
+        pump(80);
+        for i in 1..=8 {
+            mouse_to(60 + 20 * i, sh - 300);
+            pump(30);
+        }
+        button(false);
+        pump(700);
+        say!(log, "a drag outside left it open: {}", is_open(island));
+        click(sw / 2 - 320, 400);
+        pump(600);
+        say!(log, "a click inside left it open: {}", is_open(island));
+        shot(&dir, "30-still-open", view);
+        click(away.0, away.1);
+        pump(900);
+        say!(log, "a click outside closed it: {}", !is_open(island));
+        hotkey(island);
+        pump(1200);
+        mouse_to(away.0, away.1);
+        pump(100);
+        button(true);
+        button(false);
+        pump(900);
+        say!(log, "a tap outside closed it: {}", !is_open(island));
+        hotkey(island);
+        pump(1200);
+        say!(log, "open again for Esc: {}", is_open(island));
+        key(VK_ESCAPE, true);
+        pump(70);
+        key(VK_ESCAPE, false);
+        pump(900);
+        say!(log, "Esc closed it: {}", !is_open(island));
+
+        // 10. the icon in the tray
+        tray_click(island);
+        pump(1200);
+        say!(log, "the tray icon opened it: {}", is_open(island));
+        tray_click(island);
+        pump(900);
+        say!(log, "the tray icon closed it: {}", !is_open(island));
+
+        // 11. another "always on top" window over the pill: the island takes its place back
+        let cover = window("probeCover", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, (sw / 2 - 90, 0, 180, 70));
+        SetWindowPos(cover, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        pump(30);
+        let under = !is_on_top(island, sw / 2, 22);
+        pump(2300);
+        say!(log, "a window was put over the pill: {under}; the island is on top again: {}", is_on_top(island, sw / 2, 22));
+        DestroyWindow(cover);
+        pump(500);
+        let overlay = window("probeOverlay", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, (0, 0, sw, sh));
+        SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        pump(2300);
+        say!(log, "an overlay over the whole screen stays above: {}", !is_on_top(island, sw / 2, 22));
+        DestroyWindow(overlay);
+        pump(1500);
+
+        // 12. another resolution: the island moves to the new middle
+        let mut mode: DEVMODEW = std::mem::zeroed();
+        mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        mode.dmPelsWidth = 800;
+        mode.dmPelsHeight = 600;
+        mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        let changed = ChangeDisplaySettingsW(&mode, 0);
+        pump(2500);
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(island, &mut r);
+        let nw = GetSystemMetrics(SM_CXSCREEN);
+        say!(log, "resolution changed ({changed}) to {nw} wide: the middle of the island is at {}, of the screen at {}", (r.left + r.right) / 2, nw / 2);
+        ChangeDisplaySettingsW(null(), 0);
+        pump(2500);
+        GetWindowRect(island, &mut r);
+        say!(log, "and back: the island at {}, the screen at {}", (r.left + r.right) / 2, GetSystemMetrics(SM_CXSCREEN) / 2);
+
+        // 13. a track without a cover: it is found on the internet
+        let music = player(src as isize);
+        match &music {
+            Ok(_) => say!(log, "the probe plays a track"),
+            Err(e) => say!(log, "the probe could not start a media session: {e}"),
+        }
+        pump(8000);
+        shot(&dir, "31-pill-music", view);
+        hotkey(island);
+        pump(1500);
+        shot(&dir, "32-panel-music", view);
 
         let gone = child.try_wait().expect("wait");
         say!(log, "the program {}", match gone { Some(s) => format!("ended by itself: {s}"), None => "was still running at the end".into() });
