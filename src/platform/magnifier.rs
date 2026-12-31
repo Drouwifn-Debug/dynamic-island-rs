@@ -1,5 +1,6 @@
-//! A live picture of what lies under the island. The Windows Magnification API renders a part of the screen without the
-//! island (it is on the filter list) into a hidden window of its own; screenshots keep showing the island.
+//! A live picture of what lies under the island (and under the side drawer). The Windows Magnification API renders a part
+//! of the screen without the window (it is on the filter list) into a hidden window of its own; screenshots keep showing
+//! it. Each of the two windows has a magnifier of its own, both on one thread.
 //!
 //! The filter counts only for a window that has been on the screen when the magnifier is made: one made while the island
 //! had never been shown keeps the island in its pictures for good, and setting the filter again does not help. So the
@@ -28,8 +29,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 /// A part of the screen: x, y, width, height (physical pixels).
 pub type Area = (i32, i32, i32, i32);
 
-/// A message about a new picture is on its way to the window (no second one is posted until it has arrived).
-pub static POSTED: AtomicBool = AtomicBool::new(false);
+/// Who looks: the island and the side drawer.
+pub const ISLAND: usize = 0;
+pub const SIDE: usize = 1;
+const EYES: usize = 2;
+
+/// A message about a new picture is on its way (no second one is posted until it has arrived).
+pub static POSTED: [AtomicBool; EYES] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 /// After this long without a change the screen is looked at only now and then (ms).
 const CALM_AFTER: Duration = Duration::from_millis(600);
@@ -71,8 +77,8 @@ struct Slot {
 }
 
 struct Shared {
-    job: Mutex<Job>,
-    slot: Mutex<Slot>,
+    job: Mutex<[Job; EYES]>,
+    slot: Mutex<[Slot; EYES]>,
     answered: Condvar,
     /// the API gives no pictures: the screen is grabbed the old way
     dead: AtomicBool,
@@ -93,8 +99,9 @@ pub struct Grabber {
 }
 
 impl Grabber {
-    /// `island` is left out of the pictures; `msg` is posted to it when a new one is there.
-    pub fn spawn(island: isize, msg: u32) -> Option<Grabber> {
+    /// Each of `eyes` is a window that is left out of its own pictures and the message that says a new one is there; the
+    /// messages are posted to `island`.
+    pub fn spawn(island: isize, eyes: [(isize, u32); EYES]) -> Option<Grabber> {
         if load_file(CRASHED).trim() == env!("CARGO_PKG_VERSION") {
             log("magnifier: it crashed before, the glass keeps a still picture");
             return None;
@@ -104,9 +111,9 @@ impl Grabber {
         if wake.is_null() {
             return None;
         }
-        let shared = Arc::new(Shared { job: Mutex::new(Job::default()), slot: Mutex::new(Slot::default()), answered: Condvar::new(), dead: AtomicBool::new(false), wake: wake as isize });
+        let shared = Arc::new(Shared { job: Mutex::new(Default::default()), slot: Mutex::new(Default::default()), answered: Condvar::new(), dead: AtomicBool::new(false), wake: wake as isize });
         let theirs = shared.clone();
-        std::thread::Builder::new().name("magnifier".into()).spawn(move || unsafe { run(theirs, island as HWND, msg) }).ok()?;
+        std::thread::Builder::new().name("magnifier".into()).spawn(move || unsafe { run(theirs, island as HWND, eyes) }).ok()?;
         Some(Grabber { shared })
     }
 
@@ -117,9 +124,10 @@ impl Grabber {
     }
 
     /// What to watch (None = nothing) and how often at most. Cheap: the thread is woken only when this changes.
-    pub fn watch(&self, area: Option<Area>, pace: u32) {
+    pub fn watch(&self, eye: usize, area: Option<Area>, pace: u32) {
         {
-            let mut job = lock(&self.shared.job);
+            let mut jobs = lock(&self.shared.job);
+            let job = &mut jobs[eye];
             // the thread reads the pace at its next round: it needs no waking for that
             job.pace = pace;
             if job.area == area {
@@ -132,10 +140,11 @@ impl Grabber {
         self.wake();
     }
 
-    /// The magnifier made anew: the old one had the island in its pictures.
-    pub fn renew(&self) {
+    /// The magnifier made anew: the old one had the window in its pictures.
+    pub fn renew(&self, eye: usize) {
         {
-            let mut job = lock(&self.shared.job);
+            let mut jobs = lock(&self.shared.job);
+            let job = &mut jobs[eye];
             job.anew = job.anew.wrapping_add(1);
             job.ask = job.ask.wrapping_add(1);
         }
@@ -143,17 +152,18 @@ impl Grabber {
     }
 
     /// The newest picture, if it was not taken yet.
-    pub fn take(&self) -> Option<LivePic> {
-        lock(&self.shared.slot).pic.take()
+    pub fn take(&self, eye: usize) -> Option<LivePic> {
+        lock(&self.shared.slot)[eye].pic.take()
     }
 
     /// A picture of `area` as the screen is now, waiting at most `wait` for it.
-    pub fn grab_now(&self, area: Area, pace: u32, wait: Duration) -> Option<LivePic> {
+    pub fn grab_now(&self, eye: usize, area: Area, pace: u32, wait: Duration) -> Option<LivePic> {
         if self.shared.dead.load(Ordering::Acquire) {
             return None;
         }
         let ask = {
-            let mut job = lock(&self.shared.job);
+            let mut jobs = lock(&self.shared.job);
+            let job = &mut jobs[eye];
             job.area = Some(area);
             job.pace = pace;
             job.ask = job.ask.wrapping_add(1);
@@ -161,11 +171,11 @@ impl Grabber {
         };
         self.wake();
         let slot = lock(&self.shared.slot);
-        let (mut slot, _) = self.shared.answered.wait_timeout_while(slot, wait, |s| s.answered != ask).unwrap_or_else(|e| e.into_inner());
-        if slot.answered != ask {
+        let (mut slot, _) = self.shared.answered.wait_timeout_while(slot, wait, |s| s[eye].answered != ask).unwrap_or_else(|e| e.into_inner());
+        if slot[eye].answered != ask {
             return None;
         }
-        slot.pic.take().filter(|p| (p.x, p.y) == (area.0, area.1))
+        slot[eye].pic.take().filter(|p| (p.x, p.y) == (area.0, area.1))
     }
 }
 
@@ -327,120 +337,175 @@ unsafe fn in_step(since: Instant, pace: u32) {
     }
 }
 
-unsafe fn run(shared: Arc<Shared>, island: HWND, msg: u32) {
+/// One window that looks at the screen through a magnifier of its own.
+struct Eye {
+    /// the window that is left out of its pictures
+    win: HWND,
+    /// says that a new picture is there
+    msg: u32,
+    mag: Option<Mag>,
+    /// its magnifier could not be made
+    blind: bool,
+    anew: u32,
+    /// the `ask` of the last look (a new one does not wait for its turn) and of the last answer
+    seen: u32,
+    done: u32,
+    /// when it looks next
+    due: Instant,
+    last: Vec<u8>,
+    last_area: Option<Area>,
+    changed_at: Instant,
+    misses: u32,
+    /// the pictures have been black since (and of which area)
+    black_since: Option<Instant>,
+    black_area: Option<Area>,
+}
+
+/// What the thread counts, for the log.
+#[derive(Default)]
+struct Stats {
+    works: bool,
+    blacks: u32,
+    /// how long the first pictures took
+    timed: u32,
+    spent: Duration,
+}
+
+/// One look for one window. Gives how long until its next one (ms).
+unsafe fn look(api: &Api, shared: &Shared, island: HWND, i: usize, eye: &mut Eye, job: Job, stats: &mut Stats) -> u32 {
+    let Some(area) = job.area else { return CALM_MS };
+    // the magnifier is made only once the window is on the screen (see the top of this file)
+    if eye.mag.is_none() {
+        if IsWindowVisible(eye.win) == 0 {
+            return CALM_MS;
+        }
+        DwmFlush();
+        eye.mag = Mag::new(api, eye.win);
+    }
+    let Some(mag) = eye.mag.as_mut() else {
+        eye.blind = true;
+        if i == ISLAND {
+            shared.dead.store(true, Ordering::Release);
+        }
+        log("magnifier: not available, the glass keeps a still picture");
+        lock(&shared.slot)[i].answered = job.ask;
+        shared.answered.notify_all();
+        return CALM_MS;
+    };
+    let asked = job.ask != eye.done;
+    let started = Instant::now();
+    let got = mag.grab(api, area).map(|(width, height, bgra)| LivePic { x: area.0, y: area.1, w: width, h: height, bgra });
+    if eye.black_area != Some(area) {
+        (eye.black_area, eye.black_since) = (Some(area), None);
+    }
+    let black = got.as_ref().is_some_and(LivePic::blank);
+    if !black {
+        eye.black_since = None;
+    }
+    if black && eye.black_since.get_or_insert_with(Instant::now).elapsed() < BLANK_TRUST {
+        // not believed yet: asked again at the next frame of the screen
+        stats.blacks = stats.blacks.saturating_add(1);
+        if stats.blacks <= 3 {
+            log(&format!("magnifier: a black picture of {}x{}, asked again", area.2, area.3));
+        }
+        return 8;
+    }
+    match got {
+        Some(pic) => {
+            if !stats.works {
+                stats.works = true;
+                log(&format!("magnifier: live picture {}x{}, monitors: {}", pic.w, pic.h, GetSystemMetrics(SM_CMONITORS)));
+            }
+            eye.misses = 0;
+            if stats.timed < 200 {
+                stats.timed += 1;
+                stats.spent += started.elapsed();
+                if stats.timed == 200 {
+                    log(&format!("magnifier: {:.1} ms a picture", stats.spent.as_secs_f32() * 5.0));
+                }
+            }
+            let changed = eye.last_area != Some(area) || eye.last != pic.bgra;
+            if changed {
+                eye.changed_at = Instant::now();
+                eye.last.clone_from(&pic.bgra);
+                eye.last_area = Some(area);
+            }
+            if changed || asked {
+                lock(&shared.slot)[i].pic = Some(pic);
+                if !POSTED[i].swap(true, Ordering::AcqRel) {
+                    PostMessageW(island, eye.msg, 0, 0);
+                }
+            }
+        }
+        None => {
+            eye.misses = eye.misses.saturating_add(1);
+            if eye.misses == 30 {
+                log("magnifier: no picture");
+                if !stats.works {
+                    shared.dead.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+    eye.done = job.ask;
+    lock(&shared.slot)[i].answered = job.ask;
+    shared.answered.notify_all();
+    if eye.changed_at.elapsed() < CALM_AFTER && stats.works {
+        job.pace
+    } else {
+        CALM_MS
+    }
+}
+
+unsafe fn run(shared: Arc<Shared>, island: HWND, eyes: [(isize, u32); EYES]) {
     THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
-    let give_up = || {
+    let Some(api) = Api::load() else {
         log("magnifier: not available, the glass keeps a still picture");
         shared.dead.store(true, Ordering::Release);
         shared.answered.notify_all();
-    };
-    let Some(api) = Api::load() else {
-        give_up();
         return;
     };
-    let mut mag: Option<Mag> = None;
-    let mut anew = 0;
-    let mut last: Vec<u8> = Vec::new();
-    let mut last_area = None;
-    let mut changed_at = Instant::now();
-    let mut done_ask = 0;
-    let (mut works, mut misses) = (false, 0u32);
-    // the pictures have been black since (and of which area)
-    let (mut black_since, mut black_area, mut blacks) = (None::<Instant>, None, 0u32);
-    // how long the first pictures took, for the log
-    let (mut timed, mut spent) = (0u32, Duration::ZERO);
+    let now = Instant::now();
+    let mut eyes = eyes.map(|(win, msg)| Eye { win: win as HWND, msg, mag: None, blind: false, anew: 0, seen: 0, done: 0, due: now, last: Vec::new(), last_area: None, changed_at: now, misses: 0, black_since: None, black_area: None });
+    let mut stats = Stats::default();
     let wake = shared.wake as HANDLE;
     loop {
-        let job = *lock(&shared.job);
-        // the pace is counted from here, so that the time of taking the picture is part of it
-        let started = Instant::now();
-        let mut pause = None;
-        if job.anew != anew {
-            anew = job.anew;
-            (mag, last_area, misses) = (None, None, 0);
-        }
-        // the magnifier is made only once the island is on the screen (see the top of this file)
-        if job.area.is_some() && mag.is_none() {
-            if IsWindowVisible(island) != 0 {
-                DwmFlush();
-                mag = Mag::new(&api, island);
-                if mag.is_none() {
-                    give_up();
-                    return;
-                }
-            } else {
-                pause = Some(CALM_MS);
+        let jobs = *lock(&shared.job);
+        // the earliest next look
+        let mut next: Option<(Instant, u32)> = None;
+        for (i, eye) in eyes.iter_mut().enumerate() {
+            let job = jobs[i];
+            if job.anew != eye.anew {
+                eye.anew = job.anew;
+                (eye.mag, eye.last_area, eye.misses, eye.due) = (None, None, 0, Instant::now());
             }
-        }
-        if let (Some(area), Some(mag)) = (job.area, mag.as_mut()) {
-            let asked = job.ask != done_ask;
-            let got = mag.grab(&api, area).map(|(width, height, bgra)| LivePic { x: area.0, y: area.1, w: width, h: height, bgra });
-            if black_area != Some(area) {
-                (black_area, black_since) = (Some(area), None);
+            if job.area.is_none() || eye.blind {
+                continue;
             }
-            let black = got.as_ref().is_some_and(LivePic::blank);
-            if !black {
-                black_since = None;
-            }
-            if black && black_since.get_or_insert_with(Instant::now).elapsed() < BLANK_TRUST {
-                // not believed yet: asked again at the next frame of the screen
-                blacks = blacks.saturating_add(1);
-                if blacks <= 3 {
-                    log(&format!("magnifier: a black picture of {}x{}, asked again", area.2, area.3));
-                }
-                pause = Some(8);
-            } else {
-                match got {
-                    Some(pic) => {
-                        if !works {
-                            works = true;
-                            log(&format!("magnifier: live picture {}x{}, monitors: {}", pic.w, pic.h, GetSystemMetrics(SM_CMONITORS)));
-                        }
-                        misses = 0;
-                        if timed < 200 {
-                            timed += 1;
-                            spent += started.elapsed();
-                            if timed == 200 {
-                                log(&format!("magnifier: {:.1} ms a picture", spent.as_secs_f32() * 5.0));
-                            }
-                        }
-                        let changed = last_area != Some(area) || last != pic.bgra;
-                        if changed {
-                            changed_at = Instant::now();
-                            last.clone_from(&pic.bgra);
-                            last_area = Some(area);
-                        }
-                        if changed || asked {
-                            lock(&shared.slot).pic = Some(pic);
-                            if !POSTED.swap(true, Ordering::AcqRel) {
-                                PostMessageW(island, msg, 0, 0);
-                            }
-                        }
-                    }
-                    None => {
-                        misses = misses.saturating_add(1);
-                        if misses == 30 {
-                            log("magnifier: no picture");
-                            if !works {
-                                shared.dead.store(true, Ordering::Release);
-                            }
-                        }
-                    }
-                }
-                done_ask = job.ask;
-                lock(&shared.slot).answered = job.ask;
-                shared.answered.notify_all();
+            let mut pause = job.pace;
+            if job.ask != eye.seen || Instant::now() >= eye.due {
+                eye.seen = job.ask;
+                // the pace is counted from here, so that the time of taking the picture is part of it
+                let started = Instant::now();
+                pause = look(&api, &shared, island, i, eye, job, &mut stats);
                 if shared.dead.load(Ordering::Acquire) {
+                    shared.answered.notify_all();
                     return;
                 }
-                pause = Some(if changed_at.elapsed() < CALM_AFTER && works { job.pace } else { CALM_MS });
+                eye.due = started + Duration::from_millis(pause.max(8) as u64 - 4);
+            } else if eye.changed_at.elapsed() >= CALM_AFTER {
+                pause = CALM_MS;
+            }
+            if next.map_or(true, |n| eye.due < n.0) {
+                next = Some((eye.due, pause));
             }
         }
         // wait: for the next frame of the screen, for a while, or until the job changes
-        match pause {
-            Some(p) if p < CALM_MS => in_step(started, p),
-            p => {
-                MsgWaitForMultipleObjects(1, &wake, 0, p.unwrap_or(INFINITE), QS_ALLINPUT);
+        match next {
+            Some((due, pause)) if pause < CALM_MS => in_step(Instant::now(), due.saturating_duration_since(Instant::now()).as_millis() as u32 + 4),
+            other => {
+                let ms = other.map_or(INFINITE, |(due, _)| due.saturating_duration_since(Instant::now()).as_millis() as u32);
+                MsgWaitForMultipleObjects(1, &wake, 0, ms, QS_ALLINPUT);
             }
         }
         // the windows of this thread have to answer messages

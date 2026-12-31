@@ -55,6 +55,17 @@ pub struct LayerRef<'a> {
 pub struct Sweep {
     pub x: f32,
     pub alpha: f32,
+    /// width of the band (DIP), its opacity in the middle and its colour
+    pub width: f32,
+    pub peak: f32,
+    pub color: [u8; 3],
+}
+
+impl Sweep {
+    /// The wide white light of the pill.
+    pub fn white(x: f32, alpha: f32) -> Sweep {
+        Sweep { x, alpha, width: 130.0, peak: 88.0 / 255.0, color: [255; 3] }
+    }
 }
 
 /// Vertical white gradient over the whole island (position 0..1, opacity).
@@ -344,23 +355,25 @@ fn compose_band(c: &Ctx, dst: &mut [u8], ya: i32, yb: i32) {
         if let Some(sw) = sweep.filter(|w| w.alpha > 0.004) {
             let yb = ((fy + 0.5 - sh.y) / s + 100.0) * sn;
             // the band covers x where 0 < u < 130, u = (x - sweep) * cos + yb: only that stretch of the row is touched
-            let (u_lo, u_hi) = ((0.0 - yb) / cs, (130.0 - yb) / cs);
+            let (u_lo, u_hi) = ((0.0 - yb) / cs, (sw.width - yb) / cs);
+            let half = sw.width * 0.5;
             let to_i = |v: f32| (((v + sw.x) * s + sh.x - 0.5).floor() as i32 - xa).clamp(0, n as i32) as usize;
             let (i_lo, i_hi) = (to_i(u_lo) , (to_i(u_hi) + 1).min(n));
             for i in i_lo..i_hi {
                 let xl = ((xa + i as i32) as f32 + 0.5 - sh.x) / s - sw.x;
                 let u = xl * cs + yb;
-                if u <= 0.0 || u >= 130.0 {
+                if u <= 0.0 || u >= sw.width {
                     continue;
                 }
-                let tri = 1.0 - (u / 65.0 - 1.0).abs();
-                let sa = ((88.0 / 255.0) * tri * sw.alpha * 255.0 + 0.5) as u32;
+                let tri = 1.0 - (u / half - 1.0).abs();
+                let sa = (sw.peak * tri * sw.alpha * 255.0 + 0.5) as u32;
                 if sa == 0 {
                     continue;
                 }
                 let isa = 255 - sa;
-                for v in row[i * 4..i * 4 + 4].iter_mut() {
-                    *v = (sa + d255(*v as u32 * isa)).min(255) as u8;
+                for (k, v) in row[i * 4..i * 4 + 4].iter_mut().enumerate() {
+                    let src = if k == 3 { sa } else { d255(sw.color[k] as u32 * sa) };
+                    *v = (src + d255(*v as u32 * isa)).min(255) as u8;
                 }
             }
         }
@@ -409,6 +422,11 @@ fn compose_band(c: &Ctx, dst: &mut [u8], ya: i32, yb: i32) {
 /// The soft shadow under the island: always the same (blur about 10 px, 9 px down, 42 %), whatever the size.
 /// Drawn at a lower resolution, blurred, then enlarged by hand. The part under the body is skipped (the body replaces it).
 pub fn shadow(out: &mut Pixmap, sh: Shape, s: f32) {
+    shadow_with(out, sh, s, (0.0, 9.0 * s), 0.42);
+}
+
+/// As [`shadow`], thrown by `off` pixels and as dark as `opacity`.
+pub fn shadow_with(out: &mut Pixmap, sh: Shape, s: f32, off: (f32, f32), opacity: f32) {
     let q = (2.0 * s).round().max(2.0);
     let (fw, fh) = (out.width() as usize, out.height() as usize);
     let (sw, shh) = (((fw as f32) / q).ceil() as usize + 2, ((fh as f32) / q).ceil() as usize + 2);
@@ -417,13 +435,12 @@ pub fn shadow(out: &mut Pixmap, sh: Shape, s: f32) {
         None => return,
     };
     let r = sh.radius();
-    let dy = 9.0 * s;
-    if let Some(p) = rrect(sh.x / q, (sh.y + dy) / q, sh.w / q, sh.h / q, r / q) {
+    let (dx, dy) = off;
+    if let Some(p) = rrect((sh.x + dx) / q, (sh.y + dy) / q, sh.w / q, sh.h / q, r / q) {
         fill(&mut sp, &p, [0, 0, 0, 255], None);
     }
     let rb = 5usize;
     blur_alpha(&mut sp, rb);
-    let opacity = 0.42;
     let a: Vec<f32> = sp.data().chunks_exact(4).map(|p| p[3] as f32 * opacity).collect();
     let cols: Vec<(usize, f32)> = (0..fw)
         .map(|x| {
@@ -433,7 +450,7 @@ pub fn shadow(out: &mut Pixmap, sh: Shape, s: f32) {
         .collect();
     let (x0, x1) = ((sh.x + r).max(0.0) as usize, (sh.x + sh.w - r).max(0.0) as usize);
     // the shadow reaches only so far: the rest of the (possibly much bigger) frame is not touched
-    let reach = 3.0 * rb as f32 * q + dy + 2.0 * q + 4.0;
+    let reach = 3.0 * rb as f32 * q + dy.abs() + dx.abs() + 2.0 * q + 4.0;
     let (ya, yb) = (((sh.y - reach).floor().max(0.0)) as usize, (((sh.y + sh.h + reach).ceil()).max(0.0) as usize).min(fh));
     let (xa, xb) = (((sh.x - reach).floor().max(0.0)) as usize, (((sh.x + sh.w + reach).ceil()).max(0.0) as usize).min(fw));
     let data = out.data_mut();
@@ -631,7 +648,7 @@ mod bench {
         run("+glass", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: None, shine: 1.0 }, &[], None, &mut out);
         run("+wash", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: Some(([200.0, 90.0, 120.0], 0.7)), shine: 1.0 }, &[], None, &mut out);
         run("+layers", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: Some(([200.0, 90.0, 120.0], 0.7)), shine: 1.0 }, &lay, None, &mut out);
-        run("+sweep", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: Some(([200.0, 90.0, 120.0], 0.7)), shine: 1.0 }, &lay, Some(Sweep { x: 300.0, alpha: 0.4 }), &mut out);
+        run("+sweep", &Material { glass: g(), tint: [20.0, 20.0, 24.0, 234.0], wash: Some(([200.0, 90.0, 120.0], 0.7)), shine: 1.0 }, &lay, Some(Sweep::white(300.0, 0.4)), &mut out);
         let t = Instant::now();
         for _ in 0..20 {
             shadow(&mut out, sh, 1.0);

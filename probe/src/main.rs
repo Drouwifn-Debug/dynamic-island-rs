@@ -232,6 +232,37 @@ unsafe fn key(vk: u16, down: bool) {
     SendInput(1, &i, std::mem::size_of::<INPUT>() as i32);
 }
 
+unsafe fn right_click(x: i32, y: i32) {
+    mouse_to(x, y);
+    pump(150);
+    for flags in [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP] {
+        let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+        SendInput(1, &i, std::mem::size_of::<INPUT>() as i32);
+        pump(80);
+    }
+    pump(200);
+}
+
+unsafe fn rect(h: HWND) -> RECT {
+    let mut r: RECT = std::mem::zeroed();
+    GetWindowRect(h, &mut r);
+    r
+}
+
+/// The middle of an item of a popup menu of another program.
+unsafe fn menu_item(menu: HWND, i: u32) -> Option<(i32, i32)> {
+    // MN_GETHMENU
+    let h = SendMessageW(menu, 0x01E1, 0, 0) as HMENU;
+    let mut r: RECT = std::mem::zeroed();
+    (!h.is_null() && GetMenuItemRect(null_mut(), h, i, &mut r) != 0 && r.right > r.left).then(|| ((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+}
+
+/// The window of the side drawer is as big as what it shows.
+unsafe fn drawer_open(d: HWND) -> bool {
+    let r = rect(d);
+    IsWindowVisible(d) != 0 && r.bottom - r.top > 200 && r.right - r.left > 70
+}
+
 /// The window of the island is as big as what it shows.
 unsafe fn is_open(island: HWND) -> bool {
     let mut r: RECT = std::mem::zeroed();
@@ -425,9 +456,17 @@ fn main() {
     let data = home.join("DynamicIslandRs").to_str().unwrap().to_string();
     let mut log = String::new();
     let (png, bat, folder, files_dir) = files();
+    // the settings of the PowerShell drawer: its shortcuts are taken over
+    let old_dir = home.join("IslandDrawer");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    let esc = |s: &str| s.replace('\\', "\\\\");
+    let json = format!("\u{feff}{{\"items\":[{{\"n\":\"open-me\",\"p\":\"{}\"}},{{\"n\":\"Блокнот\",\"p\":\"{}\"}},{{\"n\":\"\",\"p\":\"https://example.com\"}}],\"posY\":0.5,\"autoClose\":true}}", esc(&bat), esc("C:\\Windows\\System32\\notepad.exe"));
+    std::fs::write(old_dir.join("settings.json"), json).unwrap();
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(null());
+        // as if the PowerShell drawer were running
+        let old_quit = CreateEventW(null(), 0, 0, w("Global\\IslandDrawerQuit").as_ptr());
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         say!(log, "screen {sw}x{sh}, dpi {}", GetDpiForSystem());
 
@@ -704,8 +743,11 @@ fn main() {
         GetWindowRect(island, &mut r);
         let nw = GetSystemMetrics(SM_CXSCREEN);
         say!(log, "resolution changed ({changed}) to {nw} wide: the middle of the island is at {}, of the screen at {}", (r.left + r.right) / 2, nw / 2);
+        let drawer = FindWindowW(w("DynamicIslandRsDrawer").as_ptr(), null());
+        say!(log, "the drawer's right edge at {} wide: {}", nw, rect(drawer).right);
         ChangeDisplaySettingsW(null(), 0);
         pump(2500);
+        say!(log, "and back: the drawer's right edge {}", rect(drawer).right);
         GetWindowRect(island, &mut r);
         say!(log, "and back: the island at {}, the screen at {}", (r.left + r.right) / 2, GetSystemMetrics(SM_CXSCREEN) / 2);
 
@@ -720,6 +762,140 @@ fn main() {
         hotkey(island);
         pump(1500);
         shot(&dir, "32-panel-music", view);
+
+        // 14. the side drawer: taken over from the PowerShell one, opened, used, closed
+        hotkey(island);
+        pump(1500);
+        say!(log, "drawer window shown: {}", !drawer.is_null() && IsWindowVisible(drawer) != 0);
+        say!(log, "the old drawer was asked to close: {}", WaitForSingleObject(old_quit, 0) == 0);
+        say!(log, "drawer.txt:\n{}", std::fs::read_to_string(format!("{data}\\drawer.txt")).unwrap_or_else(|e| format!("({e})")));
+        let mut wa: RECT = std::mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0);
+        let cy = (wa.top + wa.bottom) / 2;
+        say!(log, "work area {}x{}", wa.right - wa.left, wa.bottom - wa.top);
+        let side = Area { x: wa.right - 360, y: (cy - 250).max(0), w: 360, h: 500 };
+        let handle = (wa.right - 9, cy);
+        // four places in one column: three shortcuts and "+"
+        let place = |i: i32| (wa.right - 35, cy - 75 + 50 * i);
+        repaint();
+        mouse_to(away.0, away.1);
+        pump(1500);
+        say!(log, "drawer handle: {:?}", { let r = rect(drawer); (r.right - r.left, r.bottom - r.top) });
+        shot(&dir, "40-drawer-handle", side);
+        mouse_to(handle.0, handle.1);
+        pump(800);
+        shot(&dir, "41-drawer-hover", side);
+        click(handle.0, handle.1);
+        pump(1500);
+        say!(log, "a click on the handle opened it: {}", drawer_open(drawer));
+        shot(&dir, "42-drawer-open", side);
+        let p = place(1);
+        mouse_to(p.0, p.1);
+        pump(900);
+        shot(&dir, "43-drawer-tooltip", side);
+        OFFSET.fetch_add(35, Ordering::Relaxed);
+        repaint();
+        pump(900);
+        shot(&dir, "44-drawer-live-glass", side);
+        say!(log, "cpu, drawer open and still: {:.0}% of one core", {
+            let (c0, t0) = (cpu_ms(process), Instant::now());
+            pump(3000);
+            (cpu_ms(process) - c0) / (t0.elapsed().as_secs_f64() * 1000.0) * 100.0
+        });
+        right_click(p.0, p.1);
+        pump(600);
+        shot(&dir, "45-drawer-edit", side);
+        right_click(p.0, p.1);
+        pump(400);
+        let _ = std::fs::remove_file(files_dir.join("opened.txt"));
+        let p = place(0);
+        click(p.0, p.1);
+        pump(2500);
+        say!(log, "the shortcut was launched: {}; the drawer closed after it: {}", files_dir.join("opened.txt").exists(), !drawer_open(drawer));
+        shot(&dir, "46-drawer-after-launch", side);
+        click(handle.0, handle.1);
+        pump(1200);
+        let was = drawer_open(drawer);
+        click(away.0, away.1);
+        pump(900);
+        say!(log, "open: {was}; a click outside closed it: {}", !drawer_open(drawer));
+        click(handle.0, handle.1);
+        pump(1200);
+        let was = drawer_open(drawer);
+        key(VK_ESCAPE, true);
+        pump(70);
+        key(VK_ESCAPE, false);
+        pump(900);
+        say!(log, "open: {was}; Esc closed it: {}", !drawer_open(drawer));
+        // a file dragged onto the closed handle
+        let (d, v) = (dir.clone(), side);
+        let r = drag_in(src, from, handle, &png, move || shot(&d, "47-drawer-drag-over", v));
+        pump(1800);
+        say!(log, "drop on the drawer: {:#x}, effect {}; still open: {}", r.0, r.1, drawer_open(drawer));
+        say!(log, "drawer.txt:\n{}", std::fs::read_to_string(format!("{data}\\drawer.txt")).unwrap_or_else(|e| format!("({e})")));
+        shot(&dir, "48-drawer-after-drop", side);
+        // "+": five places now, the last one
+        click(wa.right - 35, cy + 100);
+        pump(3000);
+        let title = w("Что добавить в шторку? Программы, ярлыки, файлы");
+        let dialog = FindWindowW(w("#32770").as_ptr(), title.as_ptr());
+        say!(log, "the file dialog came up: {}; the drawer stayed open: {}", !dialog.is_null(), drawer_open(drawer));
+        shot(&dir, "49-drawer-dialog", Area { x: 0, y: 0, w: sw, h: sh });
+        if !dialog.is_null() {
+            PostMessageW(dialog, WM_COMMAND, 2, 0);
+            pump(1000);
+        }
+        click(away.0, away.1);
+        pump(900);
+        say!(log, "dialog gone: {}; a click outside closed the drawer: {}", FindWindowW(w("#32770").as_ptr(), title.as_ptr()).is_null(), !drawer_open(drawer));
+
+        // 15. the menu of the tray: "Шторка" opens it
+        mouse_to(sw / 2, sh - 100);
+        pump(300);
+        PostMessageW(island, WM_APP + 2, 0, WM_RBUTTONUP as isize);
+        pump(1000);
+        let menu = FindWindowW(w("#32768").as_ptr(), null());
+        say!(log, "tray menu: {}", !menu.is_null());
+        if !menu.is_null() {
+            let m = rect(menu);
+            // the second item is "Шторка"
+            let item = menu_item(menu, 1);
+            say!(log, "the item of the drawer in the menu: {item:?} (menu {},{} - {},{})", m.left, m.top, m.right, m.bottom);
+            let p = item.unwrap_or(((m.left + m.right) / 2, m.top + (m.bottom - m.top) * 3 / 11));
+            mouse_to(p.0, p.1);
+            pump(1500);
+            shot(&dir, "50-tray-menu", Area { x: 0, y: 0, w: sw, h: sh });
+            let mut sub: HWND = null_mut();
+            let mut h: HWND = null_mut();
+            for _ in 0..8 {
+                h = FindWindowExW(null_mut(), h, w("#32768").as_ptr(), null());
+                if h.is_null() {
+                    break;
+                }
+                if h != menu && IsWindowVisible(h) != 0 {
+                    sub = h;
+                }
+            }
+            say!(log, "submenu of the drawer: {}", !sub.is_null());
+            if !sub.is_null() {
+                let s = rect(sub);
+                let p = menu_item(sub, 0).unwrap_or(((s.left + s.right) / 2, s.top + 13));
+                click(p.0, p.1);
+                pump(1500);
+                say!(log, "the menu opened the drawer: {}", drawer_open(drawer));
+                shot(&dir, "51-drawer-from-menu", side);
+                click(away.0, away.1);
+                pump(900);
+            }
+        }
+        key(VK_ESCAPE, true);
+        key(VK_ESCAPE, false);
+        pump(1500);
+        say!(log, "cpu, everything closed: {:.0}% of one core", {
+            let (c0, t0) = (cpu_ms(process), Instant::now());
+            pump(5000);
+            (cpu_ms(process) - c0) / (t0.elapsed().as_secs_f64() * 1000.0) * 100.0
+        });
 
         let gone = child.try_wait().expect("wait");
         say!(log, "the program {}", match gone { Some(s) => format!("ended by itself: {s}"), None => "was still running at the end".into() });

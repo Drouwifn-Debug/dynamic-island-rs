@@ -1,4 +1,5 @@
 //! What the tab "Полка" asks of Windows: files dragged onto the island and away from it, their pictures, opening them.
+//! The side drawer takes dragged files and links through the same code.
 //! `windows-sys` has no COM interfaces, so the few that are needed are written out as tables of functions.
 
 use super::{log, MediaMsg};
@@ -12,6 +13,7 @@ use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::*;
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Ole::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
@@ -47,15 +49,19 @@ pub enum Drag {
 }
 
 thread_local! {
-    /// the files that were dropped and wait for the window to take them
-    static DROPPED: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
+    /// the files that were dropped and wait for their window to be asked about them
+    static DROPPED: RefCell<Vec<(isize, Vec<String>)>> = const { RefCell::new(Vec::new()) };
     /// the drag that is going on started at the island: it must not be dropped back on it
     static OUTGOING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The files that were dropped since the last call.
-pub fn take_dropped() -> Vec<Vec<String>> {
-    DROPPED.with(|d| std::mem::take(&mut *d.borrow_mut()))
+/// The files that were dropped on the window since the last call.
+pub fn take_dropped(hwnd: HWND) -> Vec<Vec<String>> {
+    DROPPED.with(|d| {
+        let (mine, other): (Vec<_>, Vec<_>) = std::mem::take(&mut *d.borrow_mut()).into_iter().partition(|f| f.0 == hwnd as isize);
+        *d.borrow_mut() = other;
+        mine.into_iter().map(|f| f.1).collect()
+    })
 }
 
 #[repr(C)]
@@ -71,15 +77,18 @@ struct TargetTable {
 
 static TARGET_TABLE: TargetTable = TargetTable { query_interface, add_ref, release: release_target, drag_enter, drag_over, drag_leave, drop: dropped };
 
-/// The island as a place to drop files on (an `IDropTarget`). It lives as long as the program.
+/// A window of the program as a place to drop files on (an `IDropTarget`). It lives as long as the program.
 #[repr(C)]
 struct Target {
     table: *const TargetTable,
     hwnd: HWND,
-    /// posted to the window when files were dropped
+    /// posted to this window when files were dropped
+    post: HWND,
     msg: u32,
     notify: fn(Drag),
-    /// the drag that is over the island now carries files
+    /// the drawer: links are taken as well, and files dragged away from the island
+    drawer: bool,
+    /// the drag that is over the window now carries something it takes
     files: Cell<bool>,
 }
 
@@ -118,7 +127,7 @@ fn choose(allowed: u32) -> u32 {
 
 unsafe extern "system" fn drag_enter(this: *mut c_void, data: *mut c_void, _keys: u32, pt: POINTL, effect: *mut u32) -> HRESULT {
     let t = &*(this as *const Target);
-    t.files.set(!OUTGOING.with(Cell::get) && has_files(data));
+    t.files.set(if t.drawer { has_files(data) || link_of(data).is_some() } else { !OUTGOING.with(Cell::get) && has_files(data) });
     over(t, pt, effect);
     S_OK
 }
@@ -145,16 +154,47 @@ unsafe extern "system" fn drag_leave(this: *mut c_void) -> HRESULT {
 
 unsafe extern "system" fn dropped(this: *mut c_void, data: *mut c_void, _keys: u32, _pt: POINTL, effect: *mut u32) -> HRESULT {
     let t = &*(this as *const Target);
-    let files = if t.files.replace(false) { files_of(data) } else { Vec::new() };
+    let mut files = Vec::new();
+    if t.files.replace(false) {
+        files = files_of(data);
+        if files.is_empty() && t.drawer {
+            files.extend(link_of(data));
+        }
+    }
     *effect = if files.is_empty() { DROPEFFECT_NONE } else { choose(*effect) };
     if *effect == DROPEFFECT_NONE {
         (t.notify)(Drag::Leave);
     } else {
         // handled by the window later: the program that dragged waits for this call to come back
-        DROPPED.with(|d| d.borrow_mut().push(files));
-        PostMessageW(t.hwnd, t.msg, 0, 0);
+        DROPPED.with(|d| d.borrow_mut().push((t.hwnd as isize, files)));
+        PostMessageW(t.post, t.msg, 0, 0);
     }
     S_OK
+}
+
+/// The link that is being dragged (a text that is nothing but a web address).
+unsafe fn link_of(data: *mut c_void) -> Option<String> {
+    if data.is_null() {
+        return None;
+    }
+    let table = &**(data as *const *const DataTable);
+    let text = FORMATETC { cfFormat: CF_UNICODETEXT, ..file_list() };
+    let mut medium: STGMEDIUM = std::mem::zeroed();
+    if (table.get_data)(data, &text, &mut medium) < 0 {
+        return None;
+    }
+    let mem = medium.u.hGlobal;
+    let mut out = None;
+    let p = GlobalLock(mem) as *const u16;
+    if !p.is_null() {
+        let max = (GlobalSize(mem) / 2).min(4096);
+        let len = (0..max).find(|&i| *p.add(i) == 0).unwrap_or(max);
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+        out = Some(s.trim().to_string()).filter(|s| dynamic_island::drawer::is_url(s));
+        GlobalUnlock(mem);
+    }
+    ReleaseStgMedium(&mut medium);
+    out
 }
 
 /// The first functions of an `IDataObject`.
@@ -205,9 +245,10 @@ unsafe fn files_of(data: *mut c_void) -> Vec<String> {
     out
 }
 
-/// Makes the window a place to drop files on. `OleInitialize` has to have been called on this thread.
-pub unsafe fn register(hwnd: HWND, msg: u32, notify: fn(Drag)) {
-    let target = Box::leak(Box::new(Target { table: &TARGET_TABLE, hwnd, msg, notify, files: Cell::new(false) }));
+/// Makes the window a place to drop files on; `msg` is posted to `post` after a drop. `OleInitialize` has to have been
+/// called on this thread.
+pub unsafe fn register(hwnd: HWND, post: HWND, msg: u32, notify: fn(Drag), drawer: bool) {
+    let target = Box::leak(Box::new(Target { table: &TARGET_TABLE, hwnd, post, msg, notify, drawer, files: Cell::new(false) }));
     let hr = RegisterDragDrop(hwnd, target as *mut Target as *mut c_void);
     if hr < 0 {
         log(&format!("shelf: files cannot be dropped on the island ({:#x})", hr as u32));
@@ -301,6 +342,17 @@ unsafe fn picture(path: &str, scale: f32) -> Option<FilePic> {
     }
     let thumb = if is_picture(path) { image_of(factory, 192, SIIGBF_THUMBNAILONLY).map(|p| FilePic { thumb: true, ..p }) } else { None };
     let out = thumb.or_else(|| image_of(factory, (32.0 * scale).round() as i32, SIIGBF_ICONONLY));
+    release(factory);
+    out
+}
+
+/// The Windows icon of a file or a folder (COM has to be initialised on this thread).
+pub unsafe fn icon(path: &str, size: i32) -> Option<FilePic> {
+    let mut factory: *mut c_void = null_mut();
+    if SHCreateItemFromParsingName(wide(path).as_ptr(), null_mut(), &IID_IMAGE_FACTORY, &mut factory) < 0 || factory.is_null() {
+        return None;
+    }
+    let out = image_of(factory, size, SIIGBF_ICONONLY);
     release(factory);
     out
 }
