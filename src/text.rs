@@ -44,6 +44,15 @@ impl Fonts {
         Some(f)
     }
 
+    /// Only the two faces the drawer needs (the big ones stay with the pill).
+    pub fn plain() -> Option<Fonts> {
+        let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let read = |n: &str| std::fs::read(format!("{}\\Fonts\\{}", dir, n)).ok();
+        let mut f = Fonts::from_data(read("segoeui.ttf").into_iter().collect(), read("segoeuib.ttf").into_iter().collect())?;
+        f.lazy = ["seguisym.ttf", "YuGothM.ttc", "msyh.ttc", "malgun.ttf"].iter().map(|n| format!("{}\\Fonts\\{}", dir, n)).collect();
+        Some(f)
+    }
+
     /// The thin face, or the usual one where there is none.
     pub fn light(&mut self) -> &mut Fonts {
         if self.light.is_some() {

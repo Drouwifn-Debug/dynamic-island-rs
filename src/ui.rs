@@ -3893,7 +3893,7 @@ impl App {
                 }
             }
         }
-        let sweep = if self.sweep_a.v > 0.004 { Some(Sweep { x: self.sweep_x.v, alpha: self.sweep_a.v }) } else { None };
+        let sweep = if self.sweep_a.v > 0.004 { Some(Sweep::white(self.sweep_x.v, self.sweep_a.v)) } else { None };
         compose::compose(&mut out, shape, &mat, &layers, sweep, s);
         out
     }
