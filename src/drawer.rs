@@ -1080,6 +1080,16 @@ impl Drawer {
         }
     }
 
+    /// Is there something to click under the point (for the shape of the pointer)?
+    pub fn pointing(&self, sx: i32, sy: i32) -> bool {
+        let (x, y) = self.local(sx, sy);
+        if self.expanded {
+            self.tile_at(x, y).is_some() || self.badge_under(x, y).is_some()
+        } else {
+            self.in_zone(x, y)
+        }
+    }
+
     /// The right button switches the red crosses on and off.
     pub fn pointer_menu(&mut self, sx: i32, sy: i32) {
         let (x, y) = self.local(sx, sy);

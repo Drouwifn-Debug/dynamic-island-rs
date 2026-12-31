@@ -33,6 +33,10 @@ pub enum MediaMsg {
     Shot(Option<String>, bool),
     /// a cover found on the internet: the title and the artist it was asked for
     NetCover(String, String, Cover),
+    /// the Windows icon for a shortcut of the side drawer
+    SideIcon(String, Option<FilePic>),
+    /// a shortcut of the side drawer was launched: its place and whether Windows did it
+    SideLaunched(usize, bool),
 }
 
 /// A tiny log file (%LOCALAPPDATA%\\DynamicIslandRs\\log.txt): the program has no console, so this is how errors can be seen.
@@ -105,6 +109,8 @@ pub fn save_file(name: &str, text: &str) {
     }
 }
 
+#[cfg(any(windows, fakewin))]
+mod drawer;
 #[cfg(any(windows, fakewin))]
 mod magnifier;
 #[cfg(any(windows, fakewin))]
