@@ -1,0 +1,126 @@
+screen 1024x768, dpi 96
+probe drop target: 0x0
+drop on the pill: 0x40100, effect 1
+drop on the panel: 0x40100, effect 1
+drop of a folder: 0x40100, effect 1
+shelf.txt:
+C:\Users\runneradmin\AppData\Local\Temp\probe-files\Проект «островок»
+C:\Users\runneradmin\AppData\Local\Temp\probe-files\open-me.bat
+C:\Users\runneradmin\AppData\Local\Temp\probe-files\закат над морем.png
+
+the clicked file was opened: true
+dragged out and received: ["C:\\Users\\runneradmin\\AppData\\Local\\Temp\\probe-files\\закат над морем.png"]
+the picture is still where it was: true
+picture on the clipboard: true
+screenshot files: ["C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\probe-home\\DynamicIslandRs\\Screenshots\\Island_20270101_184920.png"]
+cpu, shelf open and still: 2% of one core
+shelf.txt after clearing: Ok("")
+150 pictures of the opening panel: darkest mean 104, most black pixels 4%
+opened by a click on the pill: true
+4 s after the pointer went away it is still open: true
+a drag outside left it open: true
+a click inside left it open: true
+a click outside closed it: true
+a tap outside closed it: true
+open again for Esc: true
+Esc closed it: true
+the tray icon opened it: true
+the tray icon closed it: true after 931 ms
+round 0: and opened again: true
+the tray icon closed it: true after 877 ms
+round 1: and opened again: true
+the tray icon closed it: true after 765 ms
+round 2: and opened again: true
+closed for the next check: true
+a window was put over the pill: true; the island is on top again: true
+an overlay over the whole screen stays above: true
+resolution changed (0) to 800 wide: the middle of the island is at 401, of the screen at 400
+the drawer's right edge at 800 wide: 800
+and back: the drawer's right edge 1024
+and back: the island at 513, the screen at 512
+the probe plays a track
+drawer window shown: true
+the old drawer was asked to close: true
+the old drawer's autostart was removed: true; ours is there: true
+drawer.txt:
+open-me	C:\Users\RUNNER~1\AppData\Local\Temp\probe-files\open-me.bat
+Блокнот	C:\Windows\System32\notepad.exe
+example.com	https://example.com
+
+work area 1024x720
+drawer handle: (43, 118)
+a click on the handle opened it: true
+cpu, drawer open and still: 4% of one core
+the shortcut was launched: true; the drawer closed after it: true
+open: true; a click outside closed it: true
+open: true; Esc closed it: true
+drop on the drawer: 0x40100, effect 1; still open: true
+drawer.txt:
+open-me	C:\Users\RUNNER~1\AppData\Local\Temp\probe-files\open-me.bat
+Блокнот	C:\Windows\System32\notepad.exe
+example.com	https://example.com
+закат над морем	C:\Users\runneradmin\AppData\Local\Temp\probe-files\закат над морем.png
+
+the file dialog came up: true; the drawer stayed open: true
+dialog gone: true; a click outside closed the drawer: true
+tray menu: true
+the item of the drawer in the menu: Some((384, 579)) (menu 257,543 - 512,668)
+submenu of the drawer: true
+the menu opened the drawer: true
+cpu, everything closed: 2% of one core
+the program was still running at the end
+---- log.txt of the program ----
+[1798829330] drawer: the shortcuts and settings of the PowerShell drawer are taken over
+[1798829330] drawer: 3 shortcuts, shown
+[1798829330] started v0.1.19: dpi scale 1, screen 1024x768
+[1798829330] drawer: the autostart of the PowerShell drawer is removed
+[1798829330] magnifier: live picture 160x72, monitors: 1
+[1798829331] animation: 19 frames in 739 ms = 26 fps | draw 0.1 ms (body 0.1, rim 0.0, shadow 0.0) worst 1 | present 0.1 ms | panel 0x 0.0 ms | scale 1.00
+[1798829334] animation: 16 frames in 419 ms = 38 fps | draw 0.9 ms (body 0.6, rim 0.3, shadow 0.1) worst 1 | present 0.2 ms | panel 0x 0.0 ms | scale 1.00
+[1798829335] animation: 24 frames in 635 ms = 38 fps | draw 1.3 ms (body 1.0, rim 0.3, shadow 0.2) worst 2 | present 0.8 ms | panel 0x 0.0 ms | scale 1.00
+[1798829338] animation: 22 frames in 584 ms = 38 fps | draw 0.9 ms (body 0.7, rim 0.3, shadow 0.1) worst 1 | present 2.7 ms | panel 0x 0.0 ms | scale 1.00
+[1798829339] animation: 50 frames in 913 ms = 55 fps | draw 6.0 ms (body 4.1, rim 1.9, shadow 1.0) worst 12 | present 0.4 ms | panel 2x 1.3 ms | scale 1.00
+[1798829341] animation: 14 frames in 426 ms = 33 fps | draw 2.5 ms (body 2.4, rim 0.0, shadow 0.3) worst 3 | present 0.6 ms | panel 14x 0.7 ms | scale 1.00
+[1798829342] animation: 28 frames in 667 ms = 42 fps | draw 2.6 ms (body 2.6, rim 0.1, shadow 0.2) worst 8 | present 0.3 ms | panel 24x 1.1 ms | scale 1.00
+[1798829344] animation: 31 frames in 621 ms = 50 fps | draw 2.2 ms (body 1.6, rim 0.6, shadow 0.7) worst 6 | present 0.5 ms | panel 0x 0.0 ms | scale 1.00
+[1798829345] animation: 38 frames in 954 ms = 40 fps | draw 7.0 ms (body 5.2, rim 1.8, shadow 1.1) worst 14 | present 0.4 ms | panel 13x 2.8 ms | scale 1.00
+[1798829348] magnifier: 26.5 ms a picture
+[1798829350] animation: 49 frames in 970 ms = 51 fps | draw 3.2 ms (body 2.6, rim 0.6, shadow 0.6) worst 12 | present 0.5 ms | panel 9x 3.5 ms | scale 1.00
+[1798829354] animation: 46 frames in 892 ms = 52 fps | draw 7.6 ms (body 5.5, rim 2.2, shadow 1.1) worst 14 | present 0.4 ms | panel 16x 3.1 ms | scale 1.00
+[1798829355] animation: 13 frames in 341 ms = 38 fps | draw 4.6 ms (body 4.2, rim 0.3, shadow 0.3) worst 8 | present 0.3 ms | panel 10x 3.5 ms | scale 1.00
+[1798829357] animation: 41 frames in 845 ms = 49 fps | draw 2.2 ms (body 1.7, rim 0.5, shadow 0.7) worst 7 | present 0.5 ms | panel 0x 0.0 ms | scale 1.00
+[1798829358] animation: 43 frames in 905 ms = 48 fps | draw 7.6 ms (body 5.6, rim 2.1, shadow 1.1) worst 16 | present 0.4 ms | panel 13x 3.1 ms | scale 1.00
+[1798829360] animation: 65 frames in 1493 ms = 44 fps | draw 4.6 ms (body 3.9, rim 0.6, shadow 0.7) worst 61 | present 0.6 ms | panel 11x 4.2 ms | scale 1.00
+[1798829364] animation: 67 frames in 1431 ms = 47 fps | draw 6.7 ms (body 5.0, rim 1.7, shadow 0.9) worst 14 | present 0.8 ms | panel 20x 3.3 ms | scale 1.00
+[1798829369] animation: 25 frames in 512 ms = 49 fps | draw 5.2 ms (body 5.1, rim 0.0, shadow 0.3) worst 7 | present 0.3 ms | panel 23x 3.6 ms | scale 1.00
+[1798829370] animation: 14 frames in 328 ms = 43 fps | draw 5.9 ms (body 5.9, rim 0.0, shadow 0.4) worst 7 | present 0.4 ms | panel 14x 3.3 ms | scale 1.00
+[1798829371] animation: 34 frames in 587 ms = 58 fps | draw 2.4 ms (body 1.8, rim 0.6, shadow 0.9) worst 6 | present 0.6 ms | panel 0x 0.0 ms | scale 1.00
+[1798829374] animation: 80 frames in 1461 ms = 55 fps | draw 5.0 ms (body 3.5, rim 1.5, shadow 1.0) worst 13 | present 0.5 ms | panel 2x 1.9 ms | scale 1.00
+[1798829378] animation: 138 frames in 2561 ms = 54 fps | draw 5.0 ms (body 3.5, rim 1.5, shadow 1.0) worst 16 | present 0.5 ms | panel 4x 1.8 ms | scale 1.00
+[1798829379] animation: 73 frames in 1346 ms = 54 fps | draw 4.4 ms (body 3.1, rim 1.3, shadow 0.9) worst 14 | present 0.5 ms | panel 2x 1.8 ms | scale 1.00
+[1798829384] animation: 205 frames in 3863 ms = 53 fps | draw 5.2 ms (body 3.6, rim 1.6, shadow 1.0) worst 14 | present 0.5 ms | panel 6x 1.9 ms | scale 1.00
+[1798829389] animation: 204 frames in 3823 ms = 53 fps | draw 5.2 ms (body 3.6, rim 1.6, shadow 1.0) worst 15 | present 0.5 ms | panel 6x 1.8 ms | scale 1.00
+[1798829394] animation: 209 frames in 3898 ms = 54 fps | draw 5.1 ms (body 3.5, rim 1.5, shadow 1.0) worst 13 | present 0.4 ms | panel 6x 1.8 ms | scale 1.00
+[1798829399] animation: 212 frames in 3912 ms = 54 fps | draw 5.1 ms (body 3.5, rim 1.5, shadow 1.0) worst 14 | present 0.4 ms | panel 6x 1.8 ms | scale 1.00
+[1798829404] animation: 226 frames in 4208 ms = 54 fps | draw 4.8 ms (body 3.3, rim 1.4, shadow 1.0) worst 14 | present 0.4 ms | panel 6x 1.8 ms | scale 1.00
+[1798829409] animation: 211 frames in 3888 ms = 54 fps | draw 4.9 ms (body 3.3, rim 1.5, shadow 0.9) worst 13 | present 0.4 ms | panel 6x 1.8 ms | scale 1.00
+[1798829414] animation: 227 frames in 4192 ms = 54 fps | draw 4.9 ms (body 3.4, rim 1.5, shadow 1.0) worst 14 | present 0.4 ms | panel 6x 1.8 ms | scale 1.00
+[1798829419] animation: 206 frames in 3895 ms = 53 fps | draw 5.1 ms (body 3.5, rim 1.6, shadow 1.0) worst 14 | present 0.4 ms | panel 6x 1.8 ms | scale 1.00
+[1798829422] animation: 146 frames in 2699 ms = 54 fps | draw 5.0 ms (body 3.5, rim 1.5, shadow 1.0) worst 14 | present 0.4 ms | panel 4x 1.9 ms | scale 1.00
+[1798829424] animation: 60 frames in 1356 ms = 44 fps | draw 5.7 ms (body 3.9, rim 1.8, shadow 1.0) worst 13 | present 0.6 ms | panel 12x 0.6 ms | scale 1.00
+[1798829432] animation: 38 frames in 654 ms = 58 fps | draw 2.0 ms (body 1.5, rim 0.5, shadow 0.8) worst 6 | present 0.5 ms | panel 0x 0.0 ms | scale 1.00
+[1798829433] animation: 51 frames in 900 ms = 57 fps | draw 6.6 ms (body 4.5, rim 2.1, shadow 1.1) worst 13 | present 0.4 ms | panel 2x 1.8 ms | scale 1.00
+[1798829434] animation: 39 frames in 743 ms = 52 fps | draw 2.2 ms (body 1.6, rim 0.6, shadow 0.8) worst 7 | present 0.5 ms | panel 0x 0.0 ms | scale 1.00
+[1798829435] animation: 51 frames in 890 ms = 57 fps | draw 6.5 ms (body 4.5, rim 2.0, shadow 1.1) worst 14 | present 0.4 ms | panel 2x 1.8 ms | scale 1.00
+[1798829436] animation: 38 frames in 663 ms = 57 fps | draw 2.1 ms (body 1.5, rim 0.6, shadow 0.8) worst 6 | present 0.5 ms | panel 0x 0.0 ms | scale 1.00
+[1798829437] animation: 50 frames in 891 ms = 56 fps | draw 6.7 ms (body 4.6, rim 2.1, shadow 1.1) worst 13 | present 0.4 ms | panel 2x 1.8 ms | scale 1.00
+[1798829439] animation: 45 frames in 808 ms = 56 fps | draw 2.1 ms (body 1.6, rim 0.5, shadow 0.7) worst 7 | present 0.5 ms | panel 0x 0.0 ms | scale 1.00
+[1798829440] animation: 51 frames in 888 ms = 57 fps | draw 6.4 ms (body 4.5, rim 1.9, shadow 1.1) worst 12 | present 0.4 ms | panel 2x 1.7 ms | scale 1.00
+[1798829441] animation: 45 frames in 787 ms = 57 fps | draw 2.1 ms (body 1.6, rim 0.5, shadow 0.7) worst 6 | present 0.5 ms | panel 0x 0.0 ms | scale 1.00
+[1798829443] animation: 51 frames in 890 ms = 57 fps | draw 6.5 ms (body 4.5, rim 2.0, shadow 1.1) worst 14 | present 0.4 ms | panel 2x 1.9 ms | scale 1.00
+[1798829444] animation: 38 frames in 660 ms = 58 fps | draw 2.0 ms (body 1.4, rim 0.5, shadow 0.8) worst 5 | present 0.5 ms | panel 0x 0.0 ms | scale 1.00
+[1798829445] animation: 50 frames in 908 ms = 55 fps | draw 6.7 ms (body 4.6, rim 2.0, shadow 1.1) worst 15 | present 0.4 ms | panel 2x 1.9 ms | scale 1.00
+[1798829446] animation: 38 frames in 655 ms = 58 fps | draw 2.1 ms (body 1.5, rim 0.5, shadow 0.8) worst 6 | present 0.5 ms | panel 0x 0.0 ms | scale 1.00
+[1798829463] cover: 'Daft Punk - Get Lucky' -> ok in 402 ms
+[1798829468] animation: 367 frames in 8227 ms = 45 fps | draw 1.1 ms (body 0.8, rim 0.3, shadow 0.2) worst 15 | present 0.1 ms | panel 2x 1.8 ms | scale 1.00
+

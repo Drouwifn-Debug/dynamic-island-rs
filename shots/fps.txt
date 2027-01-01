@@ -1,0 +1,4 @@
+../old/target/release/dynamic-island.exe: 58.2 fps (1777 frames in 30507 ms), draw 4.38 ms a frame
+target/release/dynamic-island.exe: 58.4 fps (1783 frames in 30513 ms), draw 4.37 ms a frame
+../old/target/release/dynamic-island.exe: 58.6 fps (1778 frames in 30367 ms), draw 4.28 ms a frame
+target/release/dynamic-island.exe: 58.3 fps (1778 frames in 30478 ms), draw 4.29 ms a frame
