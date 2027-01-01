@@ -182,6 +182,11 @@ pub fn make(pic: &LivePic, a: &Area, s: f32, refract: u8) -> Option<LiveGlass> {
 
 /// As [`make`]; `id` names the picture (a new picture has a new one), `kept` holds what can be used again.
 pub fn make_kept(pic: &LivePic, id: u32, kept: &mut Option<Blurred>, a: &Area, s: f32, refract: u8) -> Option<LiveGlass> {
+    make_shaped(pic, id, kept, a, s, refract, bevel(a.h, s))
+}
+
+/// As [`make_kept`], with a curved edge `edge` pixels wide.
+pub fn make_shaped(pic: &LivePic, id: u32, kept: &mut Option<Blurred>, a: &Area, s: f32, refract: u8, edge: f32) -> Option<LiveGlass> {
     if a.w < 4.0 || a.h < 4.0 {
         return None;
     }
@@ -217,7 +222,7 @@ pub fn make_kept(pic: &LivePic, id: u32, kept: &mut Option<Blurred>, a: &Area, s
     }
     let Blurred { snap, soft, .. } = kept.as_ref()?;
     let d = down as f32;
-    let p = LensParams { strength: (refract as f32 / 100.0).min(1.2), bevel_px: bevel(a.h, s) / d, ..LensParams::default() };
+    let p = LensParams { strength: (refract as f32 / 100.0).min(1.2), bevel_px: edge / d, ..LensParams::default() };
     // a little larger than the shape: the composer smooths the edge of the island itself
     let grow = 1.5;
     let (lx, ly) = ((a.x - grow - ox as f32) / d, (a.y - grow - oy as f32) / d);

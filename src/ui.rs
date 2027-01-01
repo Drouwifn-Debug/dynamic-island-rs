@@ -11,6 +11,7 @@ use crate::backdrop;
 use crate::calendar::Now;
 use crate::compose::{self, GlassRef, LayerRef, Material, Shape, Sweep};
 use crate::draw::*;
+use crate::drawer::DrawerLook;
 use crate::field::{Key, Mods};
 use crate::lens::{render_lens, LensParams};
 use crate::liquid::{self, Capsule, Source};
@@ -1811,6 +1812,19 @@ impl App {
 
     pub fn prefs(&self) -> &Prefs {
         &self.more.prefs
+    }
+
+    /// The colour, the glass and the transparency as the side drawer takes them over.
+    pub fn drawer_look(&self) -> DrawerLook {
+        let l = self.look.look;
+        DrawerLook {
+            base: l.theme_color().or(self.cover_tint.filter(|_| self.media.active)),
+            accent: l.accent,
+            glass: l.glass,
+            alpha: l.alpha,
+            refract: l.refract,
+            hide_full: self.more.prefs.hide_full,
+        }
     }
 
     /// The tab "Ещё" (for tests and the preview).
@@ -3893,7 +3907,7 @@ impl App {
                 }
             }
         }
-        let sweep = if self.sweep_a.v > 0.004 { Some(Sweep { x: self.sweep_x.v, alpha: self.sweep_a.v }) } else { None };
+        let sweep = if self.sweep_a.v > 0.004 { Some(Sweep::white(self.sweep_x.v, self.sweep_a.v)) } else { None };
         compose::compose(&mut out, shape, &mat, &layers, sweep, s);
         out
     }

@@ -1,6 +1,7 @@
 //! Linux preview: renders the island over a fake desktop into PNG files (no window, no Windows needed).
 //!   cargo run --release --example preview -- <out_dir> [scale]
-//!   (ONLY_LIVE=1 in the environment: only the pictures of the live glass, with their timings)
+//!   (ONLY_LIVE=1 in the environment: only the pictures of the live glass, with their timings;
+//!   ONLY_DRAWER=1: only the side drawer)
 
 use dynamic_island::media::{Cmd, Cover, MediaState};
 use dynamic_island::pill::{Battery, Clock, IdleText, MusicText};
@@ -1276,11 +1277,114 @@ fn live(desk: &(usize, usize, Vec<u8>), scale: f32, out: &str) {
     }
 }
 
+/// The side drawer at the right edge: every state side by side.
+fn drawer_scenes(desk: &(usize, usize, Vec<u8>), scale: f32, out: &str) {
+    use dynamic_island::drawer::{Drawer, DrawerLook, Item, Opts};
+    use dynamic_island::shelfview::FilePic;
+    let work = (0, 0, desk.0 as i32, desk.1 as i32);
+    let names = ["Проводник", "Блокнот", "Калькулятор", "youtube.com", "Telegram", "Steam", "Фото 2026", "Очень длинное название программы", "Яндекс", "Discord"];
+    let items = |n: usize| -> Vec<Item> {
+        (0..n)
+            .map(|i| {
+                let name = names[i % names.len()].to_string();
+                let path = if i % 4 == 3 { format!("https://s{i}.ru") } else { format!("C:\\a\\{i}.exe") };
+                Item { name, path }
+            })
+            .collect()
+    };
+    let icon = |c: [u8; 3]| {
+        let mut p = tiny_skia::Pixmap::new(48, 48).unwrap();
+        dynamic_island::draw::fill(&mut p, &dynamic_island::draw::rrect(3.0, 3.0, 42.0, 42.0, 10.0).unwrap(), [c[0], c[1], c[2], 255], None);
+        dynamic_island::draw::circle(&mut p, 24.0, 24.0, 10.0, [255, 255, 255, 230]);
+        FilePic { w: 48, h: 48, rgba: p.take(), thumb: false }
+    };
+    let pic = |a: (i32, i32, i32, i32)| {
+        let mut bgra = Vec::with_capacity((a.2 * a.3 * 4) as usize);
+        for y in a.1..a.1 + a.3 {
+            for x in a.0..a.0 + a.2 {
+                let o = (y as usize * desk.0 + x as usize) * 3;
+                bgra.extend_from_slice(&[desk.2[o + 2], desk.2[o + 1], desk.2[o], 255]);
+            }
+        }
+        LivePic { x: a.0, y: a.1, w: a.2 as usize, h: a.3 as usize, bgra }
+    };
+    let make = |n: usize, look: Option<DrawerLook>| {
+        let mut d = Drawer::new(fonts(), scale, work, items(n), Opts::default());
+        if let Some(l) = look {
+            d.set_pill(l);
+        }
+        for (i, path) in d.take_icon_requests().into_iter().enumerate() {
+            let cols = [[0x2D, 0x7D, 0xE8], [0x34, 0xA8, 0x53], [0xF2, 0x8B, 0x30], [0x8E, 0x5B, 0xD6]];
+            d.set_icon(&path, (i % 5 != 4).then(|| icon(cols[i % 4])));
+        }
+        d
+    };
+    let run = |d: &mut Drawer, secs: f32| {
+        for _ in 0..(secs * 120.0).round().max(1.0) as i32 {
+            d.tick(1.0 / 120.0);
+            if let Some(a) = d.take_glass_request() {
+                d.provide_live(pic(a));
+            }
+            let _ = d.render();
+        }
+    };
+    let shot = |d: &mut Drawer| {
+        let f = d.render();
+        let img = composite(desk, &f);
+        let (w, h) = ((230.0 * scale) as u32, (400.0 * scale) as u32);
+        image::imageops::crop_imm(&img, img.width() - w, (img.height() - h) / 2, w, h).to_image()
+    };
+    let at = |d: &Drawer, dx: f32, dy: f32| (work.2 - (dx * scale) as i32, d.top_point().1 + (dy * scale) as i32);
+    let mut shots = Vec::new();
+    let mut d = make(7, None);
+    run(&mut d, 1.2);
+    shots.push(shot(&mut d));
+    let p = d.top_point();
+    d.pointer_move(p.0, p.1);
+    run(&mut d, 0.8);
+    shots.push(shot(&mut d));
+    d.pointer_down(p.0, p.1);
+    d.pointer_up(p.0, p.1);
+    run(&mut d, 0.16);
+    shots.push(shot(&mut d));
+    run(&mut d, 1.0);
+    let (x, y) = at(&d, 80.0, -20.0);
+    d.pointer_move(x, y);
+    run(&mut d, 0.6);
+    shots.push(shot(&mut d));
+    d.pointer_menu(x, y);
+    run(&mut d, 0.6);
+    shots.push(shot(&mut d));
+    let song = DrawerLook { base: Some([214, 60, 90]), accent: [255, 140, 70], ..DrawerLook::default() };
+    let mut d = make(3, Some(song));
+    d.toggle();
+    run(&mut d, 1.2);
+    shots.push(shot(&mut d));
+    let mut d = make(20, Some(DrawerLook { accent: [90, 140, 255], alpha: 20, ..DrawerLook::default() }));
+    d.toggle();
+    run(&mut d, 1.2);
+    shots.push(shot(&mut d));
+    let mut d = make(5, Some(DrawerLook { glass: false, base: Some([60, 170, 120]), ..DrawerLook::default() }));
+    d.toggle();
+    run(&mut d, 1.2);
+    shots.push(shot(&mut d));
+    let (w, h) = (shots[0].width(), shots[0].height());
+    let mut sheet = image::RgbImage::from_pixel(4 * w + 12, 2 * h + 4, image::Rgb([255, 0, 255]));
+    for (i, s) in shots.iter().enumerate() {
+        image::imageops::replace(&mut sheet, s, ((i as u32 % 4) * (w + 4)) as i64, ((i as u32 / 4) * (h + 4)) as i64);
+    }
+    sheet.save(format!("{}/drawer.png", out)).unwrap();
+}
+
 fn main() {
     let out = std::env::args().nth(1).unwrap_or_else(|| "preview_out".into());
     let scale: f32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
     std::fs::create_dir_all(&out).unwrap();
     let desk = desktop(scale);
+    drawer_scenes(&desk, scale, &out);
+    if std::env::var_os("ONLY_DRAWER").is_some() {
+        return;
+    }
     live(&desk, scale, &out);
     if std::env::var_os("ONLY_LIVE").is_some() {
         return;
