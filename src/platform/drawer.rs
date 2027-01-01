@@ -2,7 +2,7 @@
 //! same frames and the same magnifier. What it shows and does is in `dynamic_island::drawer`.
 
 use super::magnifier::{self, Grabber};
-use super::win::{capture, cursor, full_screen, message_pos, show_frame, stay_on_top, w, Dib, HIDDEN_FROM_CAPTURE, WM_MEDIA};
+use super::win::{autostart_enabled, capture, cursor, full_screen, message_pos, show_frame, stay_on_top, w, Dib, HIDDEN_FROM_CAPTURE, RUN_KEY, WM_MEDIA};
 use super::{load_file_opt, load_setting, log, save_file, save_setting, shelf, MediaMsg};
 use dynamic_island::drawer::{self as model, Drawer, Item, Opts};
 use dynamic_island::liveglass::LivePic;
@@ -449,5 +449,20 @@ unsafe fn close_old() {
     if !event.is_null() {
         SetEvent(event);
         CloseHandle(event);
+        // this program starts with Windows and holds the drawer: the old one is not to be started next to it
+        if autostart_enabled() {
+            forget_old_autostart();
+        }
     }
+}
+
+unsafe fn forget_old_autostart() {
+    let mut key: HKEY = null_mut();
+    if RegOpenKeyExW(HKEY_CURRENT_USER, w(RUN_KEY).as_ptr(), 0, KEY_SET_VALUE, &mut key) != 0 {
+        return;
+    }
+    if RegDeleteValueW(key, w("IslandDrawer").as_ptr()) == 0 {
+        log("drawer: the autostart of the PowerShell drawer is removed");
+    }
+    RegCloseKey(key);
 }
