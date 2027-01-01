@@ -17,6 +17,18 @@ jobs:
         run: cargo build --release
       - name: Use the shelf like a person does
         run: cargo run --release --manifest-path probe/Cargo.toml -- target/release/dynamic-island.exe shots
+      - name: Build the released version, to compare
+        run: |
+          git fetch --depth 1 origin main
+          git worktree add ../old FETCH_HEAD
+          cargo build --release --manifest-path ../old/Cargo.toml
+      - name: How smooth, the released version and this one
+        shell: bash
+        run: |
+          for i in 1 2; do
+            cargo run -q --release --manifest-path probe/Cargo.toml -- ../old/target/release/dynamic-island.exe shots fps
+            cargo run -q --release --manifest-path probe/Cargo.toml -- target/release/dynamic-island.exe shots fps
+          done
       - name: Send the pictures back
         if: always()
         shell: bash

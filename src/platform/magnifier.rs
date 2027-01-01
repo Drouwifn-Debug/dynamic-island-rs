@@ -323,15 +323,14 @@ impl Drop for Mag {
     }
 }
 
-/// Waits until about `pace` ms have passed since `since`, in step with the screen: one of its frames at least.
-unsafe fn in_step(since: Instant, pace: u32) {
-    let want = Duration::from_millis(pace.max(8) as u64 - 4);
+/// Waits, in step with the screen, until `due`: for one of its frames at least.
+unsafe fn in_step(due: Instant) {
     loop {
         let before = Instant::now();
         if DwmFlush() < 0 || before.elapsed() < Duration::from_millis(1) {
             std::thread::sleep(Duration::from_millis(2));
         }
-        if since.elapsed() >= want {
+        if Instant::now() >= due {
             break;
         }
     }
@@ -502,7 +501,7 @@ unsafe fn run(shared: Arc<Shared>, island: HWND, eyes: [(isize, u32); EYES]) {
         }
         // wait: for the next frame of the screen, for a while, or until the job changes
         match next {
-            Some((due, pause)) if pause < CALM_MS => in_step(Instant::now(), due.saturating_duration_since(Instant::now()).as_millis() as u32 + 4),
+            Some((due, pause)) if pause < CALM_MS => in_step(due),
             other => {
                 let ms = other.map_or(INFINITE, |(due, _)| due.saturating_duration_since(Instant::now()).as_millis() as u32);
                 MsgWaitForMultipleObjects(1, &wake, 0, ms, QS_ALLINPUT);

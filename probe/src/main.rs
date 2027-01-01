@@ -16,6 +16,7 @@ use windows_sys::Win32::System::Com::*;
 use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::*;
+use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -249,6 +250,72 @@ unsafe fn rect(h: HWND) -> RECT {
     r
 }
 
+/// A value of the list of programs that start with Windows: set (`Some`) or looked for.
+unsafe fn autostart(name: &str, set: Option<&str>) -> bool {
+    let mut key: HKEY = null_mut();
+    if RegOpenKeyExW(HKEY_CURRENT_USER, w("Software\\Microsoft\\Windows\\CurrentVersion\\Run").as_ptr(), 0, KEY_READ | KEY_SET_VALUE, &mut key) != 0 {
+        return false;
+    }
+    let r = match set {
+        Some(value) => {
+            let v = w(value);
+            RegSetValueExW(key, w(name).as_ptr(), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32)
+        }
+        None => RegQueryValueExW(key, w(name).as_ptr(), null(), null_mut(), null_mut(), null_mut()),
+    };
+    RegCloseKey(key);
+    r == 0
+}
+
+/// Only how smooth the panel opens and closes, for comparing two builds on one machine.
+fn smoothness(exe: &str, dir: &str) {
+    let home = std::env::temp_dir().join("probe-fps");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("DynamicIslandRs")).unwrap();
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let bg = window("probeBg", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, (0, 0, sw, sh - 60));
+        BG.store(bg as isize, Ordering::Relaxed);
+        repaint();
+        pump(500);
+        let mut child = Command::new(exe).env("LOCALAPPDATA", &home).spawn().expect("start the program");
+        let class = w("DynamicIslandRs");
+        let mut island: HWND = null_mut();
+        for _ in 0..100 {
+            pump(100);
+            island = FindWindowW(class.as_ptr(), null());
+            if !island.is_null() && IsWindowVisible(island) != 0 {
+                break;
+            }
+        }
+        pump(5000);
+        for _ in 0..20 {
+            hotkey(island);
+            pump(900);
+            hotkey(island);
+            pump(900);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let log = std::fs::read_to_string(home.join("DynamicIslandRs").join("log.txt")).unwrap_or_default();
+    // "animation: N frames in M ms = ... | draw D ms": the first two are the start of the program
+    let (mut frames, mut ms, mut draw) = (0.0f64, 0.0f64, 0.0f64);
+    for line in log.lines().filter_map(|l| l.split("animation: ").nth(1)).skip(2) {
+        let v: Vec<&str> = line.split_whitespace().collect();
+        let n: f64 = v[0].parse().unwrap_or(0.0);
+        frames += n;
+        ms += v[3].parse().unwrap_or(0.0);
+        draw += n * line.split("draw ").nth(1).and_then(|d| d.split_whitespace().next()).and_then(|d| d.parse().ok()).unwrap_or(0.0);
+    }
+    let out = format!("{exe}: {:.1} fps ({frames} frames in {ms} ms), draw {:.2} ms a frame\n", frames * 1000.0 / ms.max(1.0), draw / frames.max(1.0));
+    print!("{out}");
+    let path = format!("{dir}/fps.txt");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    std::fs::write(path, old + &out).unwrap();
+}
+
 /// The middle of an item of a popup menu of another program.
 unsafe fn menu_item(menu: HWND, i: u32) -> Option<(i32, i32)> {
     // MN_GETHMENU
@@ -449,6 +516,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (exe, dir) = (args[1].clone(), args[2].clone());
     std::fs::create_dir_all(&dir).unwrap();
+    if args.get(3).is_some_and(|a| a == "fps") {
+        return smoothness(&exe, &dir);
+    }
     // settings, a log and screenshots of its own
     let home = std::env::temp_dir().join("probe-home");
     let _ = std::fs::remove_dir_all(&home);
@@ -465,8 +535,10 @@ fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(null());
-        // as if the PowerShell drawer were running
+        // as if the PowerShell drawer were running, and both it and this program started with Windows
         let old_quit = CreateEventW(null(), 0, 0, w("Global\\IslandDrawerQuit").as_ptr());
+        autostart("DynamicIslandRs", Some("x"));
+        autostart("IslandDrawer", Some("wscript.exe x"));
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         say!(log, "screen {sw}x{sh}, dpi {}", GetDpiForSystem());
 
@@ -768,6 +840,7 @@ fn main() {
         pump(1500);
         say!(log, "drawer window shown: {}", !drawer.is_null() && IsWindowVisible(drawer) != 0);
         say!(log, "the old drawer was asked to close: {}", WaitForSingleObject(old_quit, 0) == 0);
+        say!(log, "the old drawer's autostart was removed: {}; ours is there: {}", !autostart("IslandDrawer", None), autostart("DynamicIslandRs", None));
         say!(log, "drawer.txt:\n{}", std::fs::read_to_string(format!("{data}\\drawer.txt")).unwrap_or_else(|e| format!("({e})")));
         let mut wa: RECT = std::mem::zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0);

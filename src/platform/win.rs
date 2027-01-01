@@ -83,7 +83,7 @@ const CMD_AUTOSTART: usize = 1;
 const CMD_OPEN: usize = 3;
 const CMD_EXIT: usize = 2;
 const CMD_LOGS: usize = 4;
-const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+pub(super) const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_NAME: &str = "DynamicIslandRs";
 
 pub(super) fn w(s: &str) -> Vec<u16> {
@@ -1564,7 +1564,7 @@ unsafe fn exe_path() -> String {
     String::from_utf16_lossy(&buf[..n.min(buf.len())])
 }
 
-fn autostart_enabled() -> bool {
+pub(super) fn autostart_enabled() -> bool {
     unsafe {
         let mut key: HKEY = null_mut();
         if RegOpenKeyExW(HKEY_CURRENT_USER, w(RUN_KEY).as_ptr(), 0, KEY_READ, &mut key) != 0 {
